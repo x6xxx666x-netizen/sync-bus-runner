@@ -54,6 +54,34 @@ async function api(path, opts = {}) {
   return null;
 }
 
+// ---- debug heartbeat to branch relay-log (file hb.txt) ----
+const HB_BRANCH = 'relay-log';
+const hbLines = [];
+let hbSha = null, hbTimer = null, hbBusy = false;
+function hb(msg) {
+  hbLines.push(new Date().toISOString().slice(11, 19) + ' ' + msg);
+  if (hbLines.length > 40) hbLines.shift();
+  if (hbTimer) return;
+  hbTimer = setTimeout(async () => {
+    hbTimer = null;
+    if (hbBusy) return;
+    hbBusy = true;
+    try {
+      const content = Buffer.from(hbLines.join('\n') + '\n', 'utf8').toString('base64');
+      const payload = { message: 'hb', content, branch: HB_BRANCH };
+      if (hbSha) payload.sha = hbSha;
+      let put = await api(`/repos/${REPO}/contents/hb.txt`, { method: 'PUT', body: JSON.stringify(payload) });
+      if (put && (put.status === 409 || put.status === 422)) {
+        const g = await api(`/repos/${REPO}/contents/hb.txt?ref=${HB_BRANCH}`);
+        if (g && g.ok) { hbSha = (await g.json()).sha; payload.sha = hbSha; put = await api(`/repos/${REPO}/contents/hb.txt`, { method: 'PUT', body: JSON.stringify(payload) }); }
+      }
+      if (put && put.ok) { try { hbSha = (await put.json()).content.sha; } catch {} }
+    } catch {} finally { hbBusy = false; }
+  }, 400);
+}
+process.on('unhandledRejection', (e) => hb('UNHANDLED ' + String((e && e.stack) || e).slice(0, 400)));
+process.on('uncaughtException', (e) => hb('UNCAUGHT ' + String((e && e.stack) || e).slice(0, 400)));
+
 // ---- self-dispatch next run ----
 let dispatched = false;
 let workflowId = null;
@@ -75,7 +103,7 @@ async function dispatchNext() {
     });
     if (r && (r.status === 204 || r.status === 200)) {
       dispatched = true;
-      log('next run dispatched', wid);
+      log('next run dispatched', wid); hb('dispatched ' + wid);
     } else {
       log('dispatch failed', r && r.status, r && (await r.text()).slice(0, 160));
     }
@@ -144,7 +172,7 @@ function connectPool() {
   s.setKeepAlive(true, 30000);
   s.on('connect', () => {
     sockReady = true;
-    log('pool connected');
+    log('pool connected'); hb('pool connected');
     s.write(
       JSON.stringify({
         method: 'login',
@@ -170,11 +198,11 @@ function connectPool() {
     if (sock === s) {
       sockReady = false;
       sock = null;
-      log('pool closed');
+      log('pool closed'); hb('pool closed');
       setTimeout(connectPool, 2000);
     }
   });
-  s.on('error', (e) => log('pool error', e.message));
+  s.on('error', (e) => { log('pool error', e.message); hb('pool error ' + e.message); });
 }
 
 function onPoolLine(line) {
@@ -248,7 +276,7 @@ async function pollUp() {
   if (!r) return;
   if (r.status === 304) return;
   if (!r.ok) {
-    log('pollUp branches status', r.status);
+    log('pollUp branches status', r.status); hb('pollUp status ' + r.status);
     await sleep(2000);
     return;
   }
@@ -269,7 +297,7 @@ async function pollUp() {
     if (!st.init) {
       st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
       st.init = true;
-      log('up baseline', b.name, st.lastSeq);
+      log('up baseline', b.name, st.lastSeq); hb('baseline ' + b.name + ' ' + st.lastSeq);
       continue;
     }
     const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b2) => a.s - b2.s);
@@ -284,7 +312,7 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min'); hb('relay start ' + HOST + ':' + PORT);
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
