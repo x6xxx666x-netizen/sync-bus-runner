@@ -318,10 +318,7 @@ async function onMinerLine(branch, line) {
   const c = getConn(branch);
   if (m.method === 'login') {
     if (c.lastLoginLine) postDown(branch, rewriteId(c.lastLoginLine, m.id ?? 1), true);
-    else {
-      log('miner login but no cached pool login yet', branch);
-      c.pending.push(line); // will be forwarded after pool connect (login handled by pool)
-    }
+    else log('miner login but no cached pool login yet', branch);
     return;
   }
   if (m.method === 'keepalived') return;
