@@ -361,6 +361,9 @@ async function pollUp() {
     if (!b || !UP_BRANCH_RE.test(b.name)) continue;
     const tip = b.commit && b.commit.sha;
     if (!tip) continue;
+    // proactively open a pool connection for every miner branch (so login responses are ready
+    // even before the miner sends anything; avoids deadlock after relay restarts)
+    if (!conns.has(b.name)) getConn(b.name);
     const st = (pollState.branches[b.name] ||= { sha: null, lastSeq: 0, init: false });
     if (st.sha === tip) continue;
     const obj = await fetchUpFile(b.name);
