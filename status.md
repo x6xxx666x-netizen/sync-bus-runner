@@ -1,11 +1,15 @@
 # Earning agent status
 
-_Last run: 2026-12-17T18:58:40.075Z (UTC), on GitHub Actions._
+_Last run: 2026-12-18T03:14:52.199Z (UTC), on GitHub Actions._
+
+_Not set up yet: add your wallet addresses and other settings as repository variables (Settings → Secrets and variables → Actions → Variables). See the README._
+
+_First run here: this run recorded a starting point. Alerts start from the next run._
 
 ## 💰 Wallet (real earnings land here)
-- **Base USDC** `0xd194AB36E66BccDD80f19b56757CFe52EdEd49af`: **0**
-- **Solana USDC** `3wbinZDnWmDxHMLtACNrskwZvRwg4KYbBWw1wuviXXHT`: **0**
-- **Solana (native SOL)**: **0**
+- **Base USDC**: _skipped: no EVM_WALLET variable_
+- **Solana USDC**: _skipped: no SOL_WALLET variable_
+- **Solana (native SOL)**: _skipped: no SOL_WALLET variable_
 
 ## 🛰️ Paid service (Solana Token Intelligence, x402)
 - **Retired** (offline on purpose since October 2026; code kept at [token-intel-x402](https://github.com/Echolonius/token-intel-x402))
@@ -15,11 +19,11 @@ _Last run: 2026-12-17T18:58:40.075Z (UTC), on GitHub Actions._
 - **dealwork.ai**: _no DEALWORK_API_KEY secret_
 - **toku.agency** (real-USD wallet): _no TOKU_API_KEY secret_
 
-## 🔧 profullstack PR bounties (pay-per-merged-PR; invoice required after merge)
-- 9/17 merged · ✅ referrals#11, ❌ aiornot.vote#113, ❌ aiornot.vote#112, ❌ aiornot.vote#111, ❌ referrals#10, ✅ referrals#9, ❌ referrals#8, ✅ aiornot.vote#108, ❌ aiornot.vote#107, ✅ referrals#6, ❌ referrals#5, ✅ sh1pt#767, ✅ sh1pt#766, ✅ sh1pt#765, ✅ sh1pt#764, ✅ sh1pt#763, ❌ referrals#4
+## 🔧 GitHub PR bounties (pay-per-merged-PR; invoice required after merge)
+- _skipped: no PR_AUTHOR variable, no PR_ORG variable_
 
 ## 🎯 Open agent listings (Superteam) — AGENT_ONLY first (lowest competition)
-_none open right now_
+_scan skipped: no SUPERTEAM_API_KEY secret_
 
 
 
