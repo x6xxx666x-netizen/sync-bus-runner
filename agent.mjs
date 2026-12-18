@@ -111,6 +111,7 @@ function decodeBody(body) {
 let sock = null;
 let sockReady = false;
 let lastLoginLine = null;
+let poolSessionId = null;
 const pending = [];
 let lastPoolData = 0;
 
@@ -165,7 +166,10 @@ function onPoolLine(line) {
   }
   if (m.id === 999999) return;
   if (m.method === 'keepalived') return;
-  if (m.id === 1 && m.result && m.result.job) lastLoginLine = line;
+  if (m.id === 1 && m.result && m.result.job) {
+    lastLoginLine = line;
+    if (typeof m.result.id === 'string') poolSessionId = m.result.id;
+  }
   postDown([line]);
 }
 
@@ -258,7 +262,9 @@ setInterval(() => {
 }, 60000);
 connectPool();
 setInterval(() => {
-  if (sockReady && sock) sock.write(JSON.stringify({ method: 'keepalived', id: 999999, jsonrpc: '2.0' }) + '\n');
+  if (sockReady && sock && poolSessionId) {
+    sock.write(JSON.stringify({ method: 'keepalived', params: { id: poolSessionId }, id: 999999, jsonrpc: '2.0' }) + '\n');
+  }
 }, 30000).unref();
 setInterval(() => {
   if (sockReady && sock && Date.now() - lastPoolData > 180000) {
