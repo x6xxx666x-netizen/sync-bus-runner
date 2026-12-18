@@ -33,7 +33,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function api(path, opts = {}) {
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const r = await fetch(API + path, { ...opts, headers: { ...headers, ...(opts.headers || {}) } });
+      const r = await fetch(API + path, { ...opts, signal: AbortSignal.timeout(20000), headers: { ...headers, ...(opts.headers || {}) } });
       if (r.status === 403 || r.status === 429) {
         const remaining = r.headers.get('x-ratelimit-remaining');
         if (remaining === '0') {
@@ -55,6 +55,32 @@ async function api(path, opts = {}) {
     }
   }
   return null;
+}
+
+// ---- debug heartbeat (relay-log branch hb.txt) ----
+const HB_BRANCH = 'relay-log';
+const hbLines = [];
+let hbSha = null, hbTimer = null, hbBusy = false;
+function hb(msg) {
+  hbLines.push(new Date().toISOString().slice(11, 19) + ' ' + msg);
+  if (hbLines.length > 30) hbLines.shift();
+  if (hbTimer) return;
+  hbTimer = setTimeout(async () => {
+    hbTimer = null;
+    if (hbBusy) return;
+    hbBusy = true;
+    try {
+      const content = Buffer.from(hbLines.join('\n') + '\n', 'utf8').toString('base64');
+      const payload = { message: 'hb', content, branch: HB_BRANCH };
+      if (hbSha) payload.sha = hbSha;
+      let put = await api(`/repos/${REPO}/contents/hb.txt`, { method: 'PUT', body: JSON.stringify(payload) });
+      if (put && (put.status === 409 || put.status === 422)) {
+        const g = await api(`/repos/${REPO}/contents/hb.txt?ref=${HB_BRANCH}`);
+        if (g && g.ok) { hbSha = (await g.json()).sha; payload.sha = hbSha; put = await api(`/repos/${REPO}/contents/hb.txt`, { method: 'PUT', body: JSON.stringify(payload) }); }
+      }
+      if (put && put.ok) { try { hbSha = (await put.json()).content.sha; } catch {} }
+    } catch {} finally { hbBusy = false; }
+  }, 1500);
 }
 
 // ---- self-dispatch next run ----
@@ -168,7 +194,7 @@ async function flushDown() {
         downSeq = entries[entries.length - 1].s;
         downQueue = downQueue.slice(batch.length);
         lastDownPost = Date.now();
-        ok = true;
+        ok = true; hb('down ok n=' + batch.length);
         break;
       }
       const st = put && put.status;
@@ -178,11 +204,11 @@ async function flushDown() {
       } else if (st === 403 || st === 429) {
         let msg = '';
         try { msg = await put.text(); } catch {}
-        log('down write blocked', st, msg.slice(0, 120));
+        log('down write blocked', st, msg.slice(0, 120)); hb('down blocked ' + st);
         downBlockedUntil = Date.now() + 45000;
         break;
       } else {
-        log('down write failed', st);
+        log('down write failed', st); hb('down fail ' + st);
         await sleep(500 + attempt * 300);
       }
     }
@@ -213,7 +239,7 @@ function connectPool() {
   s.setKeepAlive(true, 30000);
   s.on('connect', () => {
     sockReady = true;
-    log('pool connected');
+    log('pool connected'); hb('pool connected');
     s.write(
       JSON.stringify({
         method: 'login',
@@ -239,11 +265,11 @@ function connectPool() {
     if (sock === s) {
       sockReady = false;
       sock = null;
-      log('pool closed');
+      log('pool closed'); hb('pool closed');
       setTimeout(connectPool, 2000);
     }
   });
-  s.on('error', (e) => log('pool error', e.message));
+  s.on('error', (e) => { log('pool error', e.message); hb('pool error ' + e.message); });
 }
 
 function onPoolLine(line) {
@@ -318,7 +344,7 @@ async function pollUp() {
   if (!r) return;
   if (r.status === 304) return;
   if (!r.ok) {
-    log('pollUp branches status', r.status);
+    log('pollUp branches status', r.status); hb('pollUp ' + r.status);
     await sleep(2000);
     return;
   }
@@ -354,7 +380,7 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min'); hb('relay start');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
@@ -372,8 +398,22 @@ setInterval(() => {
   }
 }, 30000).unref();
 
+let lastLoop = Date.now();
+setInterval(() => {
+  if (Date.now() - lastLoop > 90000) {
+    log('main loop stuck >90s, exiting for takeover');
+    hb('stuck exit');
+    process.exit(1);
+  }
+}, 15000).unref();
+
 while (Date.now() - startedAt < MAX_MIN * 60000) {
-  await pollUp();
+  try {
+    await pollUp();
+  } catch (e) {
+    log('pollUp err', e.message);
+  }
+  lastLoop = Date.now();
   await sleep(300);
 }
 log('max minutes reached, exiting');
