@@ -199,13 +199,14 @@ async function onMinerLine(line) {
   }
 }
 
-// ---- UP poller ----
-const pollState = { etag: null, lastId: 0, init: false };
+// ---- UP poller: git branch `up`, file up.txt with {lines:[{s,d}]} ----
+const UP_BRANCH = 'up';
+const pollState = { etag: null, lastSha: null, lastSeq: 0, init: false };
 
 async function pollUp() {
   const h = {};
   if (pollState.etag) h['If-None-Match'] = pollState.etag;
-  const r = await api(`/repos/${REPO}/issues/${UP}/comments?per_page=100&sort=created&direction=desc`, { headers: h });
+  const r = await api(`/repos/${REPO}/commits?sha=${UP_BRANCH}&per_page=1`, { headers: h });
   if (!r) return;
   if (r.status === 304) return;
   if (!r.ok) {
@@ -216,16 +217,35 @@ async function pollUp() {
   const etag = r.headers.get('etag');
   if (etag) pollState.etag = etag;
   const arr = await r.json();
-  if (!pollState.init) {
-    const cutoff = new Date(startedAt - 5000).toISOString();
-    pollState.lastId = arr.filter((c) => c.created_at < cutoff).reduce((m, c) => Math.max(m, c.id), 0);
-    pollState.init = true;
+  const sha = arr && arr[0] && arr[0].sha;
+  if (!sha || sha === pollState.lastSha) return;
+  pollState.lastSha = sha;
+  const fr = await api(`/repos/${REPO}/contents/up.txt?ref=${sha}`, { headers: { Accept: 'application/vnd.github.raw' } });
+  if (!fr || !fr.ok) {
+    log('fetch up.txt status', fr && fr.status);
+    pollState.lastSha = null;
+    return;
   }
-  const fresh = arr.filter((c) => c.id > pollState.lastId).sort((a, b) => a.id - b.id);
+  let obj;
+  try {
+    obj = JSON.parse(await fr.text());
+  } catch {
+    return;
+  }
+  const all = Array.isArray(obj.lines) ? obj.lines : [];
+  if (!pollState.init) {
+    pollState.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
+    pollState.init = true;
+    log('up baseline seq', pollState.lastSeq);
+    return;
+  }
+  const fresh = all.filter((x) => (x.s || 0) > pollState.lastSeq).sort((a, b) => a.s - b.s);
   if (!fresh.length) return;
-  pollState.lastId = Math.max(pollState.lastId, ...fresh.map((c) => c.id));
-  for (const c of fresh) {
-    for (const line of decodeBody(c.body)) await onMinerLine(line);
+  pollState.lastSeq = fresh[fresh.length - 1].s;
+  for (const x of fresh) {
+    try {
+      await onMinerLine(Buffer.from(x.d, 'base64').toString('utf8'));
+    } catch {}
   }
 }
 
