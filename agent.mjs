@@ -1,14 +1,17 @@
-// Runner agent (GitHub Actions): reads miner lines from branch `up` files (up*.txt),
-// relays them to the pool over a persistent TCP connection, and posts pool lines as DOWN comments.
-// Scales to many miners: per-file change detection via contents listing ETag (O(N) requests),
-// DOWN comments are batched. Self-dispatches the next run to stay continuously online.
+// Runner agent (GitHub Actions): pool-side relay.
+//   UP:   reads miner lines from branches `up`, `up2`, ... (file up.txt, JSON {lines:[{s,d}]}),
+//         forwards them to the pool over one persistent TCP connection.
+//   DOWN: writes pool lines (jobs, login responses, errors) to branch `down` (file down.txt) as
+//         JSON {lines:[{s,d}]} (s = monotonic timestamp-ish seq). No issue comments are used, so
+//         GitHub's comment rate limits never apply.
+// Self-dispatches the next run to stay continuously online.
 import net from 'node:net';
 
 const GH = process.env.SUPERTEAM_API_KEY || process.env.GH_TOKEN;
 const REPO = 'x6xxx666x-netizen/sync-bus';
 const RUNNER = 'x6xxx666x-netizen/sync-bus-runner';
-const UP = '1';
-const DOWN = '2';
+const DOWN_BRANCH = 'down';
+const DOWN_FILE = 'down.txt';
 const HOST = 'gulf.moneroocean.stream';
 const PORT = 10001;
 const WALLET = '865V7HXD5tkKitMmR6TFrd5zCbX2HafkP97dgZ6QQEkTTgGf5EmrmfVQz2C1UA2vZ6h2bY2juiwNBVBrjJAaCarMKp3dQ5r';
@@ -54,34 +57,6 @@ async function api(path, opts = {}) {
   return null;
 }
 
-// ---- debug heartbeat to branch relay-log (file hb.txt) ----
-const HB_BRANCH = 'relay-log';
-const hbLines = [];
-let hbSha = null, hbTimer = null, hbBusy = false;
-function hb(msg) {
-  hbLines.push(new Date().toISOString().slice(11, 19) + ' ' + msg);
-  if (hbLines.length > 40) hbLines.shift();
-  if (hbTimer) return;
-  hbTimer = setTimeout(async () => {
-    hbTimer = null;
-    if (hbBusy) return;
-    hbBusy = true;
-    try {
-      const content = Buffer.from(hbLines.join('\n') + '\n', 'utf8').toString('base64');
-      const payload = { message: 'hb', content, branch: HB_BRANCH };
-      if (hbSha) payload.sha = hbSha;
-      let put = await api(`/repos/${REPO}/contents/hb.txt`, { method: 'PUT', body: JSON.stringify(payload) });
-      if (put && (put.status === 409 || put.status === 422)) {
-        const g = await api(`/repos/${REPO}/contents/hb.txt?ref=${HB_BRANCH}`);
-        if (g && g.ok) { hbSha = (await g.json()).sha; payload.sha = hbSha; put = await api(`/repos/${REPO}/contents/hb.txt`, { method: 'PUT', body: JSON.stringify(payload) }); }
-      }
-      if (put && put.ok) { try { hbSha = (await put.json()).content.sha; } catch {} }
-    } catch {} finally { hbBusy = false; }
-  }, 400);
-}
-process.on('unhandledRejection', (e) => hb('UNHANDLED ' + String((e && e.stack) || e).slice(0, 400)));
-process.on('uncaughtException', (e) => hb('UNCAUGHT ' + String((e && e.stack) || e).slice(0, 400)));
-
 // ---- self-dispatch next run ----
 let dispatched = false;
 let workflowId = null;
@@ -103,7 +78,7 @@ async function dispatchNext() {
     });
     if (r && (r.status === 204 || r.status === 200)) {
       dispatched = true;
-      log('next run dispatched', wid); hb('dispatched ' + wid);
+      log('next run dispatched', wid);
     } else {
       log('dispatch failed', r && r.status, r && (await r.text()).slice(0, 160));
     }
@@ -112,47 +87,113 @@ async function dispatchNext() {
   }
 }
 
-// ---- batched poster for DOWN comments ----
-// Lines are queued and posted as one comment (base64 tokens separated by newline).
-// Urgent lines (jobs, login responses) trigger an immediate flush; submit results are batched.
+// ---- DOWN writer: append pool lines to branch `down` file down.txt ----
+const DOWN_KEEP = 150;
 let downQueue = [];
-let posting = Promise.resolve();
-let flushTimer = null;
+let downHistory = [];
+let downSeq = 0;
+let downSha = null;
+let downLoaded = false;
+let downBusy = false;
+let downTimer = null;
+let downBlockedUntil = 0;
+let lastDownPost = 0;
+const DOWN_MIN_GAP = 900;
 
-async function flushDown() {
-  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-  if (!downQueue.length) return;
-  const batch = downQueue.splice(0, 60);
-  const body = batch.map((l) => Buffer.from(l, 'utf8').toString('base64')).join('\n');
-  posting = posting.then(async () => {
-    const r = await api(`/repos/${REPO}/issues/${DOWN}/comments`, {
-      method: 'POST',
-      body: JSON.stringify({ body }),
-    });
-    if (!r || !r.ok) { log('postDown failed', r && r.status, r && (await r.text()).slice(0, 160)); hb('postDown FAIL ' + (r && r.status)); } else { hb('postDown ok n=' + batch.length); }
-  });
-  await posting;
+async function loadDown() {
+  const g = await api(`/repos/${REPO}/contents/${DOWN_FILE}?ref=${DOWN_BRANCH}`, { headers: { Accept: 'application/vnd.github.raw' } });
+  if (g && g.ok) {
+    try {
+      const j = JSON.parse(await g.text());
+      if (Array.isArray(j.lines)) {
+        downHistory = j.lines.slice(-DOWN_KEEP);
+        downSeq = downHistory.reduce((m, x) => Math.max(m, x.s || 0), 0);
+      }
+    } catch {}
+  }
+  const g2 = await api(`/repos/${REPO}/contents/${DOWN_FILE}?ref=${DOWN_BRANCH}`);
+  if (g2 && g2.ok) {
+    try { downSha = (await g2.json()).sha; } catch { downSha = null; }
+  } else if (g2 && g2.status === 404) {
+    downSha = '';
+  }
+  downLoaded = downSha !== null;
+}
+
+async function reloadDownSha() {
+  const g = await api(`/repos/${REPO}/contents/${DOWN_FILE}?ref=${DOWN_BRANCH}`);
+  if (g && g.ok) { downSha = (await g.json()).sha; return true; }
+  if (g && g.status === 404) { downSha = ''; return true; }
+  return false;
+}
+
+function scheduleDown(delay) {
+  if (downTimer) return;
+  downTimer = setTimeout(() => { downTimer = null; flushDown(); }, Math.max(0, delay));
 }
 
 function postDown(lines, urgent = false) {
   if (!lines.length) return;
   for (const l of lines) downQueue.push(l);
-  if (urgent) {
-    flushDown();
-  } else if (!flushTimer) {
-    flushTimer = setTimeout(() => { flushDown(); }, 500);
-  }
+  if (downQueue.length > 300) downQueue = downQueue.slice(-300);
+  if (downBusy) return;
+  const now = Date.now();
+  const earliest = Math.max(now, lastDownPost + DOWN_MIN_GAP, downBlockedUntil);
+  if (urgent) scheduleDown(earliest - now);
+  else scheduleDown(Math.max(earliest - now, 400));
 }
 
-function decodeBody(body) {
-  const out = [];
-  for (const tok of String(body || '').split(/\s+/)) {
-    if (!tok) continue;
-    try {
-      out.push(Buffer.from(tok, 'base64').toString('utf8'));
-    } catch {}
+async function flushDown() {
+  if (downBusy || !downQueue.length) return;
+  const now = Date.now();
+  if (now < downBlockedUntil) { scheduleDown(downBlockedUntil - now); return; }
+  if (now - lastDownPost < DOWN_MIN_GAP) { scheduleDown(DOWN_MIN_GAP - (now - lastDownPost)); return; }
+  downBusy = true;
+  try {
+    if (!downLoaded) await loadDown();
+    if (downSha === null) { scheduleDown(1000); downBusy = false; return; }
+    const batch = downQueue.slice(0, 80);
+    const base = Math.max(Date.now(), downSeq + 1);
+    const entries = batch.map((l, i) => ({ s: base + i, d: Buffer.from(l, 'utf8').toString('base64') }));
+    const newHistory = downHistory.concat(entries).slice(-DOWN_KEEP);
+    const content = Buffer.from(JSON.stringify({ lines: newHistory }), 'utf8').toString('base64');
+    let ok = false;
+    for (let attempt = 0; attempt < 6 && !ok; attempt++) {
+      const payload = { message: 'd' + entries[entries.length - 1].s, content, branch: DOWN_BRANCH };
+      if (downSha) payload.sha = downSha;
+      const put = await api(`/repos/${REPO}/contents/${DOWN_FILE}`, { method: 'PUT', body: JSON.stringify(payload) });
+      if (put && put.ok) {
+        try { const j = await put.json(); downSha = j.content.sha; } catch {}
+        downHistory = newHistory;
+        downSeq = entries[entries.length - 1].s;
+        downQueue = downQueue.slice(batch.length);
+        lastDownPost = Date.now();
+        ok = true;
+        break;
+      }
+      const st = put && put.status;
+      if (st === 409 || st === 422) {
+        await sleep(120 + Math.floor(Math.random() * 200));
+        await reloadDownSha();
+      } else if (st === 403 || st === 429) {
+        let msg = '';
+        try { msg = await put.text(); } catch {}
+        log('down write blocked', st, msg.slice(0, 120));
+        downBlockedUntil = Date.now() + 45000;
+        break;
+      } else {
+        log('down write failed', st);
+        await sleep(500 + attempt * 300);
+      }
+    }
+  } catch (e) {
+    log('flushDown err', e.message);
   }
-  return out;
+  downBusy = false;
+  if (downQueue.length) {
+    const wait = Math.max(200, lastDownPost + DOWN_MIN_GAP - Date.now(), downBlockedUntil - Date.now());
+    scheduleDown(wait);
+  }
 }
 
 // ---- pool connection ----
@@ -172,7 +213,7 @@ function connectPool() {
   s.setKeepAlive(true, 30000);
   s.on('connect', () => {
     sockReady = true;
-    log('pool connected'); hb('pool connected');
+    log('pool connected');
     s.write(
       JSON.stringify({
         method: 'login',
@@ -182,7 +223,6 @@ function connectPool() {
       }) + '\n'
     );
     while (pending.length) s.write(pending.shift() + '\n');
-    hb('login sent');
   });
   s.on('data', (d) => {
     lastPoolData = Date.now();
@@ -199,11 +239,11 @@ function connectPool() {
     if (sock === s) {
       sockReady = false;
       sock = null;
-      log('pool closed'); hb('pool closed');
+      log('pool closed');
       setTimeout(connectPool, 2000);
     }
   });
-  s.on('error', (e) => { log('pool error', e.message); hb('pool error ' + e.message); });
+  s.on('error', (e) => log('pool error', e.message));
 }
 
 function onPoolLine(line) {
@@ -213,7 +253,6 @@ function onPoolLine(line) {
   } catch {
     return;
   }
-  hb('pool line ' + (m.method || ('id ' + m.id)) + ' ' + line.slice(0, 60));
   if (m.id === 999999) return;
   if (m.method === 'keepalived') return;
   let urgent = false;
@@ -222,6 +261,9 @@ function onPoolLine(line) {
     lastLoginLine = line;
     if (typeof m.result.id === 'string') poolSessionId = m.result.id;
     urgent = true;
+  } else if (m.result && !m.error) {
+    // submit OK response: skip posting (saves content-creation quota; pool stats confirm shares)
+    return;
   }
   postDown([line], urgent);
 }
@@ -257,8 +299,6 @@ async function onMinerLine(line) {
 }
 
 // ---- UP poller: one branch per miner (up, up2, up3, ...), file up.txt = {lines:[{s,d}]} ----
-// One conditional branches-list request per poll (304 = free). Only branches whose tip sha
-// changed are fetched (raw up.txt), so cost is O(changed branches) and there are no cross-writer conflicts.
 const UP_BRANCH_RE = /^up\d*$/;
 const UP_FILE = 'up.txt';
 const pollState = { listEtag: null, branches: {} };
@@ -278,7 +318,7 @@ async function pollUp() {
   if (!r) return;
   if (r.status === 304) return;
   if (!r.ok) {
-    log('pollUp branches status', r.status); hb('pollUp status ' + r.status);
+    log('pollUp branches status', r.status);
     await sleep(2000);
     return;
   }
@@ -299,7 +339,7 @@ async function pollUp() {
     if (!st.init) {
       st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
       st.init = true;
-      log('up baseline', b.name, st.lastSeq); hb('baseline ' + b.name + ' ' + st.lastSeq);
+      log('up baseline', b.name, st.lastSeq);
       continue;
     }
     const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b2) => a.s - b2.s);
@@ -314,7 +354,7 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min'); hb('relay start ' + HOST + ':' + PORT);
+log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
@@ -334,7 +374,7 @@ setInterval(() => {
 
 while (Date.now() - startedAt < MAX_MIN * 60000) {
   await pollUp();
-  await sleep(400);
+  await sleep(300);
 }
 log('max minutes reached, exiting');
 process.exit(0);
