@@ -199,9 +199,18 @@ async function onMinerLine(line) {
   }
 }
 
-// ---- UP poller: git branch `up`, file up.txt with {lines:[{s,d}]} ----
+// ---- UP poller: git branch `up`, files up.txt & up2.txt with {lines:[{s,d}]} ----
 const UP_BRANCH = 'up';
-const pollState = { etag: null, lastSha: null, lastSeq: 0, init: false };
+const UP_FILES = ['up.txt', 'up2.txt'];
+const pollState = { etag: null, lastSha: null, init: {}, lastSeq: {} };
+
+async function readUpFile(name, sha) {
+  const fr = await api(`/repos/${REPO}/contents/${name}?ref=${sha}`, { headers: { Accept: 'application/vnd.github.raw' } });
+  if (!fr) return null;
+  if (fr.status === 404) return { lines: [] };
+  if (!fr.ok) { log('fetch', name, 'status', fr.status); return null; }
+  try { return JSON.parse(await fr.text()); } catch { return null; }
+}
 
 async function pollUp() {
   const h = {};
@@ -220,32 +229,24 @@ async function pollUp() {
   const sha = arr && arr[0] && arr[0].sha;
   if (!sha || sha === pollState.lastSha) return;
   pollState.lastSha = sha;
-  const fr = await api(`/repos/${REPO}/contents/up.txt?ref=${sha}`, { headers: { Accept: 'application/vnd.github.raw' } });
-  if (!fr || !fr.ok) {
-    log('fetch up.txt status', fr && fr.status);
-    pollState.lastSha = null;
-    return;
-  }
-  let obj;
-  try {
-    obj = JSON.parse(await fr.text());
-  } catch {
-    return;
-  }
-  const all = Array.isArray(obj.lines) ? obj.lines : [];
-  if (!pollState.init) {
-    pollState.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
-    pollState.init = true;
-    log('up baseline seq', pollState.lastSeq);
-    return;
-  }
-  const fresh = all.filter((x) => (x.s || 0) > pollState.lastSeq).sort((a, b) => a.s - b.s);
-  if (!fresh.length) return;
-  pollState.lastSeq = fresh[fresh.length - 1].s;
-  for (const x of fresh) {
-    try {
-      await onMinerLine(Buffer.from(x.d, 'base64').toString('utf8'));
-    } catch {}
+  for (const name of UP_FILES) {
+    const obj = await readUpFile(name, sha);
+    if (!obj) { pollState.lastSha = null; continue; }
+    const all = Array.isArray(obj.lines) ? obj.lines : [];
+    if (!pollState.init[name]) {
+      pollState.lastSeq[name] = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
+      pollState.init[name] = true;
+      log('up baseline', name, pollState.lastSeq[name]);
+      continue;
+    }
+    const fresh = all.filter((x) => (x.s || 0) > pollState.lastSeq[name]).sort((a, b) => a.s - b.s);
+    if (!fresh.length) continue;
+    pollState.lastSeq[name] = fresh[fresh.length - 1].s;
+    for (const x of fresh) {
+      try {
+        await onMinerLine(Buffer.from(x.d, 'base64').toString('utf8'));
+      } catch {}
+    }
   }
 }
 
