@@ -129,7 +129,7 @@ async function flushDown() {
       method: 'POST',
       body: JSON.stringify({ body }),
     });
-    if (!r || !r.ok) log('postDown failed', r && r.status, r && (await r.text()).slice(0, 160));
+    if (!r || !r.ok) { log('postDown failed', r && r.status, r && (await r.text()).slice(0, 160)); hb('postDown FAIL ' + (r && r.status)); } else { hb('postDown ok n=' + batch.length); }
   });
   await posting;
 }
@@ -182,6 +182,7 @@ function connectPool() {
       }) + '\n'
     );
     while (pending.length) s.write(pending.shift() + '\n');
+    hb('login sent');
   });
   s.on('data', (d) => {
     lastPoolData = Date.now();
@@ -212,6 +213,7 @@ function onPoolLine(line) {
   } catch {
     return;
   }
+  hb('pool line ' + (m.method || ('id ' + m.id)) + ' ' + line.slice(0, 60));
   if (m.id === 999999) return;
   if (m.method === 'keepalived') return;
   let urgent = false;
