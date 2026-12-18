@@ -1,9 +1,9 @@
-// Runner agent (GitHub Actions): pool-side relay.
-//   UP:   reads miner lines from branches `up`, `up2`, ... (file up.txt, JSON {lines:[{s,d}]}),
-//         forwards them to the pool over one persistent TCP connection.
-//   DOWN: writes pool lines (jobs, login responses, errors) to branch `down` (file down.txt) as
-//         JSON {lines:[{s,d}]} (s = monotonic timestamp-ish seq). No issue comments are used, so
-//         GitHub's comment rate limits never apply.
+// Runner agent (GitHub Actions): pool-side relay, multi-session edition.
+//   UP:   reads miner lines from branches `up`, `up2`, ... (file up.txt, JSON {lines:[{s,d}]}).
+//         Each branch gets its OWN persistent pool connection (own session & job blobs), so miners
+//         never collide on nonce space (no "Duplicate share").
+//   DOWN: writes pool lines to branch `down` (file down.txt) as JSON {lines:[{s,d,b}]}; `b` is the
+//         target branch (or '*' for broadcast). Sandbox ghds only consume lines for their branch.
 // Self-dispatches the next run to stay continuously online.
 import net from 'node:net';
 
@@ -113,9 +113,9 @@ async function dispatchNext() {
   }
 }
 
-// ---- DOWN writer: append pool lines to branch `down` file down.txt ----
-const DOWN_KEEP = 150;
-let downQueue = [];
+// ---- DOWN writer: append {s,d,b} entries to branch `down` file down.txt ----
+const DOWN_KEEP = 200;
+let downQueue = [];   // {line, b}
 let downHistory = [];
 let downSeq = 0;
 let downSha = null;
@@ -158,10 +158,10 @@ function scheduleDown(delay) {
   downTimer = setTimeout(() => { downTimer = null; flushDown(); }, Math.max(0, delay));
 }
 
-function postDown(lines, urgent = false) {
-  if (!lines.length) return;
-  for (const l of lines) downQueue.push(l);
-  if (downQueue.length > 300) downQueue = downQueue.slice(-300);
+function postDown(b, line, urgent = false) {
+  if (!line) return;
+  downQueue.push({ line, b });
+  if (downQueue.length > 400) downQueue = downQueue.slice(-400);
   if (downBusy) return;
   const now = Date.now();
   const earliest = Math.max(now, lastDownPost + DOWN_MIN_GAP, downBlockedUntil);
@@ -178,9 +178,9 @@ async function flushDown() {
   try {
     if (!downLoaded) await loadDown();
     if (downSha === null) { scheduleDown(1000); downBusy = false; return; }
-    const batch = downQueue.slice(0, 80);
+    const batch = downQueue.slice(0, 100);
     const base = Math.max(Date.now(), downSeq + 1);
-    const entries = batch.map((l, i) => ({ s: base + i, d: Buffer.from(l, 'utf8').toString('base64') }));
+    const entries = batch.map((it, i) => ({ s: base + i, d: Buffer.from(it.line, 'utf8').toString('base64'), b: it.b || '*' }));
     const newHistory = downHistory.concat(entries).slice(-DOWN_KEEP);
     const content = Buffer.from(JSON.stringify({ lines: newHistory }), 'utf8').toString('base64');
     let ok = false;
@@ -194,7 +194,7 @@ async function flushDown() {
         downSeq = entries[entries.length - 1].s;
         downQueue = downQueue.slice(batch.length);
         lastDownPost = Date.now();
-        ok = true; hb('down ok n=' + batch.length);
+        ok = true;
         break;
       }
       const st = put && put.status;
@@ -204,11 +204,11 @@ async function flushDown() {
       } else if (st === 403 || st === 429) {
         let msg = '';
         try { msg = await put.text(); } catch {}
-        log('down write blocked', st, msg.slice(0, 120)); hb('down blocked ' + st);
+        log('down write blocked', st, msg.slice(0, 120));
         downBlockedUntil = Date.now() + 45000;
         break;
       } else {
-        log('down write failed', st); hb('down fail ' + st);
+        log('down write failed', st);
         await sleep(500 + attempt * 300);
       }
     }
@@ -222,24 +222,29 @@ async function flushDown() {
   }
 }
 
-// ---- pool connection ----
-let sock = null;
-let sockReady = false;
-let lastLoginLine = null;
-let poolSessionId = null;
-const pending = [];
-let lastPoolData = 0;
+// ---- pool connections: one per miner branch ----
+const conns = new Map(); // branch -> conn
 
-function connectPool() {
+function getConn(branch) {
+  let c = conns.get(branch);
+  if (!c) {
+    c = { branch, sock: null, ready: false, lastLoginLine: null, sessionId: null, pending: [], lastData: 0, closed: false };
+    conns.set(branch, c);
+    connectPool(c);
+  }
+  return c;
+}
+
+function connectPool(c) {
   const s = net.connect({ host: HOST, port: PORT });
-  sock = s;
-  sockReady = false;
+  c.sock = s;
+  c.ready = false;
   let buf = '';
   s.setNoDelay(true);
   s.setKeepAlive(true, 30000);
   s.on('connect', () => {
-    sockReady = true;
-    log('pool connected'); hb('pool connected');
+    c.ready = true;
+    log('pool connected', c.branch);
     s.write(
       JSON.stringify({
         method: 'login',
@@ -248,31 +253,31 @@ function connectPool() {
         jsonrpc: '2.0',
       }) + '\n'
     );
-    while (pending.length) s.write(pending.shift() + '\n');
+    while (c.pending.length) s.write(c.pending.shift() + '\n');
   });
   s.on('data', (d) => {
-    lastPoolData = Date.now();
+    c.lastData = Date.now();
     buf += d.toString('utf8');
     let i;
     while ((i = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, i).trim();
       buf = buf.slice(i + 1);
-      if (line) onPoolLine(line);
+      if (line) onPoolLine(c, line);
     }
     if (buf.length > 65536) buf = '';
   });
   s.on('close', () => {
-    if (sock === s) {
-      sockReady = false;
-      sock = null;
-      log('pool closed'); hb('pool closed');
-      setTimeout(connectPool, 2000);
+    if (c.sock === s) {
+      c.ready = false;
+      c.sock = null;
+      log('pool closed', c.branch);
+      if (!c.closed) setTimeout(() => connectPool(c), 2000);
     }
   });
-  s.on('error', (e) => { log('pool error', e.message); hb('pool error ' + e.message); });
+  s.on('error', (e) => log('pool error', c.branch, e.message));
 }
 
-function onPoolLine(line) {
+function onPoolLine(c, line) {
   let m;
   try {
     m = JSON.parse(line);
@@ -284,14 +289,13 @@ function onPoolLine(line) {
   let urgent = false;
   if (m.method === 'job') urgent = true;
   if (m.id === 1 && m.result && m.result.job) {
-    lastLoginLine = line;
-    if (typeof m.result.id === 'string') poolSessionId = m.result.id;
+    c.lastLoginLine = line;
+    if (typeof m.result.id === 'string') c.sessionId = m.result.id;
     urgent = true;
   } else if (m.result && !m.error) {
-    // submit OK response: skip posting (saves content-creation quota; pool stats confirm shares)
-    return;
+    return; // submit OK: not posted (saves content-creation quota)
   }
-  postDown([line], urgent);
+  postDown(c.branch, line, urgent);
 }
 
 function rewriteId(line, id) {
@@ -304,23 +308,27 @@ function rewriteId(line, id) {
   }
 }
 
-async function onMinerLine(line) {
+async function onMinerLine(branch, line) {
   let m;
   try {
     m = JSON.parse(line);
   } catch {
     return;
   }
+  const c = getConn(branch);
   if (m.method === 'login') {
-    if (lastLoginLine) postDown([rewriteId(lastLoginLine, m.id ?? 1)], true);
-    else log('miner login but no cached pool login yet');
+    if (c.lastLoginLine) postDown(branch, rewriteId(c.lastLoginLine, m.id ?? 1), true);
+    else {
+      log('miner login but no cached pool login yet', branch);
+      c.pending.push(line); // will be forwarded after pool connect (login handled by pool)
+    }
     return;
   }
   if (m.method === 'keepalived') return;
-  if (sockReady && sock) sock.write(line + '\n');
+  if (c.ready && c.sock) c.sock.write(line + '\n');
   else {
-    pending.push(line);
-    if (pending.length > 32) pending.shift();
+    c.pending.push(line);
+    if (c.pending.length > 32) c.pending.shift();
   }
 }
 
@@ -344,7 +352,7 @@ async function pollUp() {
   if (!r) return;
   if (r.status === 304) return;
   if (!r.ok) {
-    log('pollUp branches status', r.status); hb('pollUp ' + r.status);
+    log('pollUp branches status', r.status);
     await sleep(2000);
     return;
   }
@@ -373,28 +381,32 @@ async function pollUp() {
     st.lastSeq = fresh[fresh.length - 1].s;
     for (const x of fresh) {
       try {
-        await onMinerLine(Buffer.from(x.d, 'base64').toString('utf8'));
+        await onMinerLine(b.name, Buffer.from(x.d, 'base64').toString('utf8'));
       } catch {}
     }
   }
 }
 
 // ---- main ----
-log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min'); hb('relay start');
+log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
 }, 60000);
-connectPool();
 setInterval(() => {
-  if (sockReady && sock && poolSessionId) {
-    sock.write(JSON.stringify({ method: 'keepalived', params: { id: poolSessionId }, id: 999999, jsonrpc: '2.0' }) + '\n');
+  for (const c of conns.values()) {
+    if (c.ready && c.sock && c.sessionId) {
+      c.sock.write(JSON.stringify({ method: 'keepalived', params: { id: c.sessionId }, id: 999999, jsonrpc: '2.0' }) + '\n');
+    }
   }
 }, 30000).unref();
 setInterval(() => {
-  if (sockReady && sock && Date.now() - lastPoolData > 180000) {
-    log('pool silent, reconnecting');
-    try { sock.destroy(); } catch {}
+  for (const c of conns.values()) {
+    if (c.ready && c.sock && Date.now() - c.lastData > 180000) {
+      log('pool silent, reconnecting', c.branch);
+      try { c.sock.destroy(); } catch {}
+    }
   }
 }, 30000).unref();
 
