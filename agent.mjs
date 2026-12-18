@@ -226,28 +226,29 @@ async function onMinerLine(line) {
   }
 }
 
-// ---- UP poller: branch `up`, files up*.txt with {lines:[{s,d}]} ----
-// One conditional contents-list request per poll (304 = free). On change, only files
-// whose blob sha changed are fetched (raw), so cost is O(changed files), not O(all files).
-const UP_BRANCH = 'up';
-const UP_FILE_RE = /^up\d*\.txt$/;
-const pollState = { listEtag: null, files: {} };
+// ---- UP poller: one branch per miner (up, up2, up3, ...), file up.txt = {lines:[{s,d}]} ----
+// One conditional branches-list request per poll (304 = free). Only branches whose tip sha
+// changed are fetched (raw up.txt), so cost is O(changed branches) and there are no cross-writer conflicts.
+const UP_BRANCH_RE = /^up\d*$/;
+const UP_FILE = 'up.txt';
+const pollState = { listEtag: null, branches: {} };
 
-async function fetchUpFile(name) {
-  const fr = await api(`/repos/${REPO}/contents/${name}?ref=${UP_BRANCH}`, { headers: { Accept: 'application/vnd.github.raw' } });
+async function fetchUpFile(branch) {
+  const fr = await api(`/repos/${REPO}/contents/${UP_FILE}?ref=${branch}`, { headers: { Accept: 'application/vnd.github.raw' } });
   if (!fr) return null;
-  if (!fr.ok) { log('fetch', name, 'status', fr.status); return null; }
+  if (fr.status === 404) return { lines: [] };
+  if (!fr.ok) { log('fetch', branch, 'status', fr.status); return null; }
   try { return JSON.parse(await fr.text()); } catch { return null; }
 }
 
 async function pollUp() {
   const h = {};
   if (pollState.listEtag) h['If-None-Match'] = pollState.listEtag;
-  const r = await api(`/repos/${REPO}/contents/?ref=${UP_BRANCH}`, { headers: h });
+  const r = await api(`/repos/${REPO}/branches?per_page=100`, { headers: h });
   if (!r) return;
   if (r.status === 304) return;
   if (!r.ok) {
-    log('pollUp list status', r.status);
+    log('pollUp branches status', r.status);
     await sleep(2000);
     return;
   }
@@ -255,21 +256,23 @@ async function pollUp() {
   if (etag) pollState.listEtag = etag;
   const arr = await r.json();
   if (!Array.isArray(arr)) return;
-  for (const ent of arr) {
-    if (!ent || ent.type !== 'file' || !UP_FILE_RE.test(ent.name)) continue;
-    const st = (pollState.files[ent.name] ||= { sha: null, lastSeq: 0, init: false });
-    if (st.sha === ent.sha) continue;
-    const obj = await fetchUpFile(ent.name);
+  for (const b of arr) {
+    if (!b || !UP_BRANCH_RE.test(b.name)) continue;
+    const tip = b.commit && b.commit.sha;
+    if (!tip) continue;
+    const st = (pollState.branches[b.name] ||= { sha: null, lastSeq: 0, init: false });
+    if (st.sha === tip) continue;
+    const obj = await fetchUpFile(b.name);
     if (!obj) continue;
-    st.sha = ent.sha;
+    st.sha = tip;
     const all = Array.isArray(obj.lines) ? obj.lines : [];
     if (!st.init) {
       st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
       st.init = true;
-      log('up baseline', ent.name, st.lastSeq);
+      log('up baseline', b.name, st.lastSeq);
       continue;
     }
-    const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b) => a.s - b.s);
+    const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b2) => a.s - b2.s);
     if (!fresh.length) continue;
     st.lastSeq = fresh[fresh.length - 1].s;
     for (const x of fresh) {
