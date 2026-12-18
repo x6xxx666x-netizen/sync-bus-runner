@@ -1,5 +1,7 @@
-// Runner agent (GitHub Actions): issue comments (UP) -> HashVault stratum -> issue comments (DOWN)
-// Also self-dispatches the next run so the relay stays continuously online.
+// Runner agent (GitHub Actions): reads miner lines from branch `up` files (up*.txt),
+// relays them to the pool over a persistent TCP connection, and posts pool lines as DOWN comments.
+// Scales to many miners: per-file change detection via contents listing ETag (O(N) requests),
+// DOWN comments are batched. Self-dispatches the next run to stay continuously online.
 import net from 'node:net';
 
 const GH = process.env.SUPERTEAM_API_KEY || process.env.GH_TOKEN;
@@ -82,11 +84,18 @@ async function dispatchNext() {
   }
 }
 
-// ---- poster queue for DOWN ----
+// ---- batched poster for DOWN comments ----
+// Lines are queued and posted as one comment (base64 tokens separated by newline).
+// Urgent lines (jobs, login responses) trigger an immediate flush; submit results are batched.
+let downQueue = [];
 let posting = Promise.resolve();
-function postDown(lines) {
-  if (!lines.length) return;
-  const body = lines.map((l) => Buffer.from(l, 'utf8').toString('base64')).join('\n');
+let flushTimer = null;
+
+async function flushDown() {
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+  if (!downQueue.length) return;
+  const batch = downQueue.splice(0, 60);
+  const body = batch.map((l) => Buffer.from(l, 'utf8').toString('base64')).join('\n');
   posting = posting.then(async () => {
     const r = await api(`/repos/${REPO}/issues/${DOWN}/comments`, {
       method: 'POST',
@@ -94,6 +103,17 @@ function postDown(lines) {
     });
     if (!r || !r.ok) log('postDown failed', r && r.status, r && (await r.text()).slice(0, 160));
   });
+  await posting;
+}
+
+function postDown(lines, urgent = false) {
+  if (!lines.length) return;
+  for (const l of lines) downQueue.push(l);
+  if (urgent) {
+    flushDown();
+  } else if (!flushTimer) {
+    flushTimer = setTimeout(() => { flushDown(); }, 500);
+  }
 }
 
 function decodeBody(body) {
@@ -166,11 +186,14 @@ function onPoolLine(line) {
   }
   if (m.id === 999999) return;
   if (m.method === 'keepalived') return;
+  let urgent = false;
+  if (m.method === 'job') urgent = true;
   if (m.id === 1 && m.result && m.result.job) {
     lastLoginLine = line;
     if (typeof m.result.id === 'string') poolSessionId = m.result.id;
+    urgent = true;
   }
-  postDown([line]);
+  postDown([line], urgent);
 }
 
 function rewriteId(line, id) {
@@ -191,7 +214,7 @@ async function onMinerLine(line) {
     return;
   }
   if (m.method === 'login') {
-    if (lastLoginLine) postDown([rewriteId(lastLoginLine, m.id ?? 1)]);
+    if (lastLoginLine) postDown([rewriteId(lastLoginLine, m.id ?? 1)], true);
     else log('miner login but no cached pool login yet');
     return;
   }
@@ -203,49 +226,52 @@ async function onMinerLine(line) {
   }
 }
 
-// ---- UP poller: git branch `up`, files up.txt & up2.txt with {lines:[{s,d}]} ----
+// ---- UP poller: branch `up`, files up*.txt with {lines:[{s,d}]} ----
+// One conditional contents-list request per poll (304 = free). On change, only files
+// whose blob sha changed are fetched (raw), so cost is O(changed files), not O(all files).
 const UP_BRANCH = 'up';
-const UP_FILES = ['up.txt', 'up2.txt'];
-const pollState = { etag: null, lastSha: null, init: {}, lastSeq: {} };
+const UP_FILE_RE = /^up\d*\.txt$/;
+const pollState = { listEtag: null, files: {} };
 
-async function readUpFile(name, sha) {
-  const fr = await api(`/repos/${REPO}/contents/${name}?ref=${sha}`, { headers: { Accept: 'application/vnd.github.raw' } });
+async function fetchUpFile(name) {
+  const fr = await api(`/repos/${REPO}/contents/${name}?ref=${UP_BRANCH}`, { headers: { Accept: 'application/vnd.github.raw' } });
   if (!fr) return null;
-  if (fr.status === 404) return { lines: [] };
   if (!fr.ok) { log('fetch', name, 'status', fr.status); return null; }
   try { return JSON.parse(await fr.text()); } catch { return null; }
 }
 
 async function pollUp() {
   const h = {};
-  if (pollState.etag) h['If-None-Match'] = pollState.etag;
-  const r = await api(`/repos/${REPO}/commits?sha=${UP_BRANCH}&per_page=1`, { headers: h });
+  if (pollState.listEtag) h['If-None-Match'] = pollState.listEtag;
+  const r = await api(`/repos/${REPO}/contents/?ref=${UP_BRANCH}`, { headers: h });
   if (!r) return;
   if (r.status === 304) return;
   if (!r.ok) {
-    log('pollUp status', r.status);
+    log('pollUp list status', r.status);
     await sleep(2000);
     return;
   }
   const etag = r.headers.get('etag');
-  if (etag) pollState.etag = etag;
+  if (etag) pollState.listEtag = etag;
   const arr = await r.json();
-  const sha = arr && arr[0] && arr[0].sha;
-  if (!sha || sha === pollState.lastSha) return;
-  pollState.lastSha = sha;
-  for (const name of UP_FILES) {
-    const obj = await readUpFile(name, sha);
-    if (!obj) { pollState.lastSha = null; continue; }
+  if (!Array.isArray(arr)) return;
+  for (const ent of arr) {
+    if (!ent || ent.type !== 'file' || !UP_FILE_RE.test(ent.name)) continue;
+    const st = (pollState.files[ent.name] ||= { sha: null, lastSeq: 0, init: false });
+    if (st.sha === ent.sha) continue;
+    const obj = await fetchUpFile(ent.name);
+    if (!obj) continue;
+    st.sha = ent.sha;
     const all = Array.isArray(obj.lines) ? obj.lines : [];
-    if (!pollState.init[name]) {
-      pollState.lastSeq[name] = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
-      pollState.init[name] = true;
-      log('up baseline', name, pollState.lastSeq[name]);
+    if (!st.init) {
+      st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
+      st.init = true;
+      log('up baseline', ent.name, st.lastSeq);
       continue;
     }
-    const fresh = all.filter((x) => (x.s || 0) > pollState.lastSeq[name]).sort((a, b) => a.s - b.s);
+    const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b) => a.s - b.s);
     if (!fresh.length) continue;
-    pollState.lastSeq[name] = fresh[fresh.length - 1].s;
+    st.lastSeq = fresh[fresh.length - 1].s;
     for (const x of fresh) {
       try {
         await onMinerLine(Buffer.from(x.d, 'base64').toString('utf8'));
@@ -255,7 +281,7 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start', REPO, 'up=' + UP, 'down=' + DOWN, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
@@ -275,7 +301,7 @@ setInterval(() => {
 
 while (Date.now() - startedAt < MAX_MIN * 60000) {
   await pollUp();
-  await sleep(500);
+  await sleep(400);
 }
 log('max minutes reached, exiting');
 process.exit(0);
