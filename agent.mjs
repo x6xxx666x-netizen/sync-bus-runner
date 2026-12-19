@@ -6,6 +6,7 @@
 //         target branch (or '*' for broadcast). Sandbox ghds only consume lines for their branch.
 // Self-dispatches the next run to stay continuously online.
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileP = promisify(execFile);
@@ -237,6 +238,23 @@ try {
   const rawKeys = JSON.parse(process.env.DAYTONA_KEYS || '[]');
   daytonaKeys = (Array.isArray(rawKeys) ? rawKeys : Object.values(rawKeys)).filter(Boolean);
 } catch (e) { log('DAYTONA_KEYS parse error', String(e.message || e).slice(0, 60)); }
+async function loadDaytonaKeys() {
+  // encrypted key list committed by the local app to sync-bus/main (AES-256-GCM, key = sha256(relay GitHub token))
+  try {
+    const r = await api(`/repos/${REPO}/contents/heal-keys.enc?ref=main`, { headers: { Accept: 'application/vnd.github.raw' } });
+    if (!r || !r.ok) return;
+    const j = JSON.parse(await r.text());
+    const key = crypto.createHash('sha256').update(String(GH)).digest();
+    const nonce = Buffer.from(j.nonce, 'base64');
+    const data = Buffer.from(j.data, 'base64');
+    const tag = data.subarray(data.length - 16);
+    const ct = data.subarray(0, data.length - 16);
+    const d = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+    d.setAuthTag(tag);
+    const arr = JSON.parse(Buffer.concat([d.update(ct), d.final()]).toString('utf8'));
+    if (Array.isArray(arr) && arr.length) daytonaKeys = arr.filter(Boolean);
+  } catch (e) { log('heal: keys load err', String((e && e.message) || e).slice(0, 60)); }
+}
 let healBusy = false;
 let healCycles = 0;
 const HEAL_ENSURE_CMD = `DIR=/home/daytona/.local/share/syswatch
@@ -272,9 +290,11 @@ async function ensureSandboxStack(key, sb) {
   } catch (e) { log('heal: ensure err', sb.name, String((e && e.message) || e).slice(0, 60)); }
 }
 async function healDaytona() {
-  if (!daytonaKeys.length || healBusy) return;
+  if (healBusy) return;
   healBusy = true;
   try {
+    await loadDaytonaKeys();
+    if (!daytonaKeys.length) return;
     healCycles++;
     const ensureStarted = (healCycles % 10 === 1);
     for (const key of daytonaKeys) {
@@ -529,14 +549,12 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.11', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.11');
+log('relay start v8.12', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.12');
 dispatchNext();
-if (daytonaKeys.length) {
-  log('daytona heal enabled for', daytonaKeys.length, 'keys');
-  healDaytona().catch(() => {});
-  setInterval(() => { healDaytona().catch(() => {}); }, 60000).unref();
-}
+log('daytona heal loop started');
+healDaytona().catch(() => {});
+setInterval(() => { healDaytona().catch(() => {}); }, 60000).unref();
 setInterval(() => {
   if (!dispatched) dispatchNext();
 }, 60000);
