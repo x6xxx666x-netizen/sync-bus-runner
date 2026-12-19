@@ -247,6 +247,9 @@ function connectPool(c) {
   const s = net.connect({ host: HOST, port: PORT });
   c.sock = s;
   c.ready = false;
+  c.lastLoginLine = null;
+  c.lastJobParams = null;
+  c.sessionId = null;
   let buf = '';
   s.setNoDelay(true);
   s.setKeepAlive(true, 30000);
@@ -303,7 +306,7 @@ function onPoolLine(c, line) {
   if (m.id === 1 && m.result && m.result.job) {
     c.lastLoginLine = line;
     if (typeof m.result.id === 'string') c.sessionId = m.result.id;
-    if (!c.lastJobParams) c.lastJobParams = m.result.job;
+    c.lastJobParams = m.result.job;
     urgent = true;
     fast = true;
   } else if (m.result && !m.error) {
@@ -432,8 +435,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.8', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.8');
+log('relay start v8.9', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.9');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
@@ -447,7 +450,7 @@ setInterval(() => {
 }, 30000).unref();
 setInterval(() => {
   for (const c of conns.values()) {
-    if (c.ready && c.sock && Date.now() - c.lastData > 180000) {
+    if (c.ready && c.sock && Date.now() - c.lastData > 90000) {
       log('pool silent, reconnecting', c.branch);
       try { c.sock.destroy(); } catch {}
     }
