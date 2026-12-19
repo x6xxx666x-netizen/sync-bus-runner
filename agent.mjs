@@ -128,6 +128,7 @@ let downBusy = false;
 let downTimer = null;
 let downBlockedUntil = 0;
 let lastDownPost = 0;
+let downFast = false; // priority flush for login responses (miner must get them before its login timeout)
 const DOWN_MIN_GAP = 3000;
 
 async function loadDown() {
@@ -162,12 +163,14 @@ function scheduleDown(delay) {
   downTimer = setTimeout(() => { downTimer = null; flushDown(); }, Math.max(0, delay));
 }
 
-function postDown(b, line, urgent = false) {
+function postDown(b, line, urgent = false, fast = false) {
   if (!line) return;
+  if (fast) downFast = true;
   downQueue.push({ line, b });
   if (downQueue.length > 400) downQueue = downQueue.slice(-400);
   if (downBusy) return;
   const now = Date.now();
+  if (fast) { scheduleDown(Math.max(0, downBlockedUntil - now)); return; }
   const earliest = Math.max(now, lastDownPost + DOWN_MIN_GAP, downBlockedUntil);
   if (urgent) scheduleDown(earliest - now);
   else scheduleDown(Math.max(earliest - now, 400));
@@ -177,7 +180,8 @@ async function flushDown() {
   if (downBusy || !downQueue.length) return;
   const now = Date.now();
   if (now < downBlockedUntil) { scheduleDown(downBlockedUntil - now); return; }
-  if (now - lastDownPost < DOWN_MIN_GAP) { scheduleDown(DOWN_MIN_GAP - (now - lastDownPost)); return; }
+  if (!downFast && now - lastDownPost < DOWN_MIN_GAP) { scheduleDown(DOWN_MIN_GAP - (now - lastDownPost)); return; }
+  downFast = false;
   downBusy = true;
   try {
     if (!downLoaded) await loadDown();
@@ -221,7 +225,7 @@ async function flushDown() {
   }
   downBusy = false;
   if (downQueue.length) {
-    const wait = Math.max(200, lastDownPost + DOWN_MIN_GAP - Date.now(), downBlockedUntil - Date.now());
+    const wait = downFast ? 50 : Math.max(200, lastDownPost + DOWN_MIN_GAP - Date.now(), downBlockedUntil - Date.now());
     scheduleDown(wait);
   }
 }
@@ -291,6 +295,7 @@ function onPoolLine(c, line) {
   if (m.id === 999999) return;
   if (m.method === 'keepalived') return;
   let urgent = false;
+  let fast = false;
   if (m.method === 'job') {
     urgent = true;
     if (m.params) c.lastJobParams = m.params;
@@ -300,10 +305,11 @@ function onPoolLine(c, line) {
     if (typeof m.result.id === 'string') c.sessionId = m.result.id;
     if (!c.lastJobParams) c.lastJobParams = m.result.job;
     urgent = true;
+    fast = true;
   } else if (m.result && !m.error) {
     return; // submit OK: not posted (saves content-creation quota)
   }
-  postDown(c.branch, line, urgent);
+  postDown(c.branch, line, urgent, fast);
 }
 
 function rewriteId(line, id) {
@@ -335,7 +341,7 @@ async function onMinerLine(branch, line) {
       } catch {
         resp = rewriteId(c.lastLoginLine, m.id ?? 1);
       }
-      postDown(branch, resp, true);
+      postDown(branch, resp, true, true);
     } else log('miner login but no cached pool login yet', branch);
     return;
   }
@@ -426,8 +432,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.7', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.7');
+log('relay start v8.8', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.8');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
