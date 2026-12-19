@@ -549,12 +549,12 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.12', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.12');
+log('relay start v8.13-test', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.13-test');
 dispatchNext();
-log('daytona heal loop started');
-healDaytona().catch(() => {});
-setInterval(() => { healDaytona().catch(() => {}); }, 60000).unref();
+log('daytona heal loop DISABLED for test');
+// healDaytona().catch(() => {});
+// setInterval(() => { healDaytona().catch(() => {}); }, 60000).unref();
 setInterval(() => {
   if (!dispatched) dispatchNext();
 }, 60000);
