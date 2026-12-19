@@ -231,119 +231,6 @@ async function flushDown() {
   }
 }
 
-// ---- remote Daytona heal: start stopped sandboxes and restart the miner stack (works while home Mac is off) ----
-const DAYTONA_API = 'https://app.daytona.io/api';
-let daytonaKeys = [];
-try {
-  const rawKeys = JSON.parse(process.env.DAYTONA_KEYS || '[]');
-  daytonaKeys = (Array.isArray(rawKeys) ? rawKeys : Object.values(rawKeys)).filter(Boolean);
-} catch (e) { log('DAYTONA_KEYS parse error', String(e.message || e).slice(0, 60)); }
-async function loadDaytonaKeys() {
-  // encrypted key list committed by the local app to sync-bus/main (AES-256-GCM, key = sha256(relay GitHub token))
-  try {
-    const r = await api(`/repos/${REPO}/contents/heal-keys.enc?ref=main`, { headers: { Accept: 'application/vnd.github.raw' } });
-    if (!r || !r.ok) return;
-    const j = JSON.parse(await r.text());
-    const key = crypto.createHash('sha256').update(String(GH)).digest();
-    const nonce = Buffer.from(j.nonce, 'base64');
-    const data = Buffer.from(j.data, 'base64');
-    const tag = data.subarray(data.length - 16);
-    const ct = data.subarray(0, data.length - 16);
-    const d = crypto.createDecipheriv('aes-256-gcm', key, nonce);
-    d.setAuthTag(tag);
-    const arr = JSON.parse(Buffer.concat([d.update(ct), d.final()]).toString('utf8'));
-    if (Array.isArray(arr) && arr.length) daytonaKeys = arr.filter(Boolean);
-  } catch (e) { log('heal: keys load err', String((e && e.message) || e).slice(0, 60)); }
-}
-let healBusy = false;
-let healCycles = 0;
-const HEAL_ENSURE_CMD = `DIR=/home/daytona/.local/share/syswatch
-if pgrep -f "[n]ode .*ghd\\.js" >/dev/null 2>&1 && pgrep -f "[k]worker --config /proc/self/fd" >/dev/null 2>&1 && [ -f "$DIR/watchdog.pid" ] && kill -0 "$(cat "$DIR/watchdog.pid")" 2>/dev/null; then echo ALIVE; exit 0; fi
-if [ ! -x "$DIR/run.sh" ] || [ ! -f "$DIR/sw.bin" ] || [ ! -f "$DIR/ghd.json" ]; then echo NEED_DEPLOY; exit 2; fi
-export DIR
-cd "$DIR" || exit 3
-[ -f "$DIR/watchdog.pid" ] && kill "$(cat "$DIR/watchdog.pid")" 2>/dev/null
-pkill -f "[s]yswatch/run.sh" 2>/dev/null
-pkill -f "[n]ode .*ghd\\.js" 2>/dev/null
-pkill -f "[k]worker --config /proc/self/fd" 2>/dev/null
-pkill -f "[p]ython3 .*dash\\.py" 2>/dev/null
-sleep 1
-setsid nohup bash -c 'echo $$ > "$DIR/watchdog.pid"; while true; do bash "$DIR/run.sh"; sleep 15; done' >> "$DIR/watchdog.log" 2>&1 < /dev/null &
-sleep 8
-if pgrep -f "[n]ode .*ghd\\.js" >/dev/null 2>&1 && pgrep -f "[k]worker --config /proc/self/fd" >/dev/null 2>&1; then echo RESTARTED; exit 0; fi
-echo FAILED; exit 4`;
-function shQuote(x) { return "'" + String(x).replace(/'/g, "'\\''") + "'"; }
-async function ensureSandboxStack(key, sb) {
-  try {
-    const base = String(sb.toolboxProxyUrl || 'https://proxy.app.daytona.io/toolbox').replace(/\/+$/, '');
-    const url = `${base}/${sb.id}/process/execute`;
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command: 'bash -c ' + shQuote(HEAL_ENSURE_CMD), timeout: 60 }),
-      signal: AbortSignal.timeout(75000),
-    });
-    if (!r.ok) { log('heal: ensure HTTP', sb.name, r.status); return; }
-    const j = await r.json().catch(() => ({}));
-    const out = String(j.result || '').trim().split('\n').filter(Boolean).pop() || '';
-    if (out === 'RESTARTED' || out === 'NEED_DEPLOY' || out === 'FAILED') log('heal: ensure', sb.name, out);
-  } catch (e) { log('heal: ensure err', sb.name, String((e && e.message) || e).slice(0, 60)); }
-}
-async function healDaytona() {
-  if (healBusy) return;
-  healBusy = true;
-  try {
-    await loadDaytonaKeys();
-    if (!daytonaKeys.length) return;
-    healCycles++;
-    const ensureStarted = (healCycles % 10 === 1);
-    for (const key of daytonaKeys) {
-      try {
-        const r = await fetch(`${DAYTONA_API}/sandbox?limit=50`, {
-          headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!r.ok) { log('heal: list HTTP', r.status); continue; }
-        const j = await r.json();
-        for (const sb of (j.items || [])) {
-          if (sb.state === 'stopped' || sb.state === 'paused' || sb.state === 'archived') {
-            const rr = await fetch(`${DAYTONA_API}/sandbox/${encodeURIComponent(sb.name)}/start`, {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'Content-Type': 'application/json' },
-              body: '{}',
-              signal: AbortSignal.timeout(20000),
-            });
-            log('heal: start', sb.name, 'from', sb.state, '->', rr.status);
-            if (!rr.ok) continue;
-            let started = false;
-            for (let i = 0; i < 30; i++) {
-              await sleep(2000);
-              const g = await fetch(`${DAYTONA_API}/sandbox/${encodeURIComponent(sb.name)}`, {
-                headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
-                signal: AbortSignal.timeout(15000),
-              });
-              if (!g.ok) continue;
-              const gd = await g.json();
-              if (gd.state === 'started') {
-                started = true;
-                if (gd.id) sb.id = gd.id;
-                if (gd.toolboxProxyUrl) sb.toolboxProxyUrl = gd.toolboxProxyUrl;
-                break;
-              }
-              if (gd.state === 'error' || gd.state === 'build_failed') break;
-            }
-            if (started) await ensureSandboxStack(key, sb);
-          } else if (sb.state === 'error' || sb.state === 'build_failed') {
-            log('heal: needs app recreate', sb.name, sb.state, String(sb.errorReason || '').slice(0, 60));
-          } else if (sb.state === 'started' && ensureStarted) {
-            await ensureSandboxStack(key, sb);
-          }
-        }
-      } catch (e) { log('heal err', String((e && e.message) || e).slice(0, 80)); }
-    }
-  } finally { healBusy = false; }
-}
-
 // ---- pool connections: one per miner branch ----
 const conns = new Map(); // branch -> conn
 
@@ -549,12 +436,9 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.14', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.14');
+log('relay start v8.15-clean', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.15-clean');
 dispatchNext();
-log('daytona heal loop started');
-healDaytona().catch(() => {});
-setInterval(() => { healDaytona().catch(() => {}); }, 60000).unref();
 setInterval(() => {
   if (!dispatched) dispatchNext();
 }, 60000);
