@@ -228,7 +228,7 @@ const conns = new Map(); // branch -> conn
 function getConn(branch) {
   let c = conns.get(branch);
   if (!c) {
-    c = { branch, sock: null, ready: false, lastLoginLine: null, sessionId: null, pending: [], lastData: 0, closed: false };
+    c = { branch, sock: null, ready: false, lastLoginLine: null, lastJobParams: null, sessionId: null, pending: [], lastData: 0, closed: false };
     conns.set(branch, c);
     connectPool(c);
   }
@@ -287,10 +287,14 @@ function onPoolLine(c, line) {
   if (m.id === 999999) return;
   if (m.method === 'keepalived') return;
   let urgent = false;
-  if (m.method === 'job') urgent = true;
+  if (m.method === 'job') {
+    urgent = true;
+    if (m.params) c.lastJobParams = m.params;
+  }
   if (m.id === 1 && m.result && m.result.job) {
     c.lastLoginLine = line;
     if (typeof m.result.id === 'string') c.sessionId = m.result.id;
+    if (!c.lastJobParams) c.lastJobParams = m.result.job;
     urgent = true;
   } else if (m.result && !m.error) {
     return; // submit OK: not posted (saves content-creation quota)
@@ -317,8 +321,18 @@ async function onMinerLine(branch, line) {
   }
   const c = getConn(branch);
   if (m.method === 'login') {
-    if (c.lastLoginLine) postDown(branch, rewriteId(c.lastLoginLine, m.id ?? 1), true);
-    else log('miner login but no cached pool login yet', branch);
+    if (c.lastLoginLine) {
+      let resp;
+      try {
+        const o = JSON.parse(c.lastLoginLine);
+        if (o.result && c.lastJobParams) o.result.job = c.lastJobParams;
+        o.id = m.id ?? 1;
+        resp = JSON.stringify(o);
+      } catch {
+        resp = rewriteId(c.lastLoginLine, m.id ?? 1);
+      }
+      postDown(branch, resp, true);
+    } else log('miner login but no cached pool login yet', branch);
     return;
   }
   if (m.method === 'keepalived') return;
