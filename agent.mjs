@@ -118,7 +118,7 @@ async function dispatchNext() {
 }
 
 // ---- DOWN writer: append {s,d,b} entries to branch `down` file down.txt ----
-const DOWN_KEEP = 200;
+const DOWN_KEEP = 80;
 let downQueue = [];   // {line, b}
 let downHistory = [];
 let downSeq = 0;
@@ -422,8 +422,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.4', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.4');
+log('relay start v8.5', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.5');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
