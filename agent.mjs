@@ -252,7 +252,7 @@ function connectPool(c) {
     s.write(
       JSON.stringify({
         method: 'login',
-        params: { login: WALLET, pass: 'x', agent: 'XMRig/6.27.0', rigid: RIGID, algo: ['rx/0'] },
+        params: { login: WALLET, pass: 'x', agent: 'XMRig/6.27.0', rigid: RIGID + '-' + c.branch, algo: ['rx/0'] },
         id: 1,
         jsonrpc: '2.0',
       }) + '\n'
@@ -369,6 +369,10 @@ async function listUpBranches() {
       const m = line.match(/^([0-9a-f]{40})\trefs\/heads\/(.+)$/);
       if (m && UP_BRANCH_RE.test(m[2])) out.push({ name: m[2], tip: m[1] });
     }
+    if (out.some((b) => /^up\d+$/.test(b.name))) {
+      const i = out.findIndex((b) => b.name === 'up');
+      if (i >= 0) out.splice(i, 1);
+    }
     if (out.length) return out;
   } catch (e) {
     log('ls-remote failed, API fallback:', String(e.message || e).slice(0, 80));
@@ -422,8 +426,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.5', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.5');
+log('relay start v8.6', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.6');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
