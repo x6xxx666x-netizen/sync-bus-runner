@@ -549,12 +549,12 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.13-test', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.13-test');
+log('relay start v8.14', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.14');
 dispatchNext();
-log('daytona heal loop DISABLED for test');
-// healDaytona().catch(() => {});
-// setInterval(() => { healDaytona().catch(() => {}); }, 60000).unref();
+log('daytona heal loop started');
+healDaytona().catch(() => {});
+setInterval(() => { healDaytona().catch(() => {}); }, 60000).unref();
 setInterval(() => {
   if (!dispatched) dispatchNext();
 }, 60000);
@@ -590,7 +590,7 @@ while (Date.now() - startedAt < MAX_MIN * 60000) {
     log('pollUp err', e.message);
   }
   lastLoop = Date.now();
-  await sleep(700);
+  await sleep(1000);
 }
 log('max minutes reached, exiting');
 process.exit(0);
