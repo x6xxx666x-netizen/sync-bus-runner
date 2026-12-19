@@ -6,10 +6,14 @@
 //         target branch (or '*' for broadcast). Sandbox ghds only consume lines for their branch.
 // Self-dispatches the next run to stay continuously online.
 import net from 'node:net';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileP = promisify(execFile);
 
 const GH = process.env.SUPERTEAM_API_KEY || process.env.GH_TOKEN;
 const REPO = 'x6xxx666x-netizen/sync-bus';
 const RUNNER = 'x6xxx666x-netizen/sync-bus-runner';
+const GIT_URL = 'https://github.com/' + REPO + '.git';
 const DOWN_BRANCH = 'down';
 const DOWN_FILE = 'down.txt';
 const HOST = 'gulf.moneroocean.stream';
@@ -356,38 +360,54 @@ async function fetchUpFile(branch) {
   try { return JSON.parse(await fr.text()); } catch { return null; }
 }
 
-async function pollUp() {
-  const h = {};
-  if (pollState.listEtag) h['If-None-Match'] = pollState.listEtag;
-  const r = await api(`/repos/${REPO}/branches?per_page=100`, { headers: h });
-  if (!r) return;
-  if (r.status === 304) return;
-  if (!r.ok) {
-    log('pollUp branches status', r.status);
-    await sleep(2000);
-    return;
+async function listUpBranches() {
+  // git ls-remote: not subject to the REST API 5000/h limit and no 100-branch pagination cap
+  try {
+    const { stdout } = await execFileP('git', ['ls-remote', '--heads', GIT_URL], { timeout: 15000, maxBuffer: 16 * 1024 * 1024 });
+    const out = [];
+    for (const line of String(stdout).split('\n')) {
+      const m = line.match(/^([0-9a-f]{40})\trefs\/heads\/(.+)$/);
+      if (m && UP_BRANCH_RE.test(m[2])) out.push({ name: m[2], tip: m[1] });
+    }
+    if (out.length) return out;
+  } catch (e) {
+    log('ls-remote failed, API fallback:', String(e.message || e).slice(0, 80));
   }
-  const etag = r.headers.get('etag');
-  if (etag) pollState.listEtag = etag;
-  const arr = await r.json();
-  if (!Array.isArray(arr)) return;
-  for (const b of arr) {
-    if (!b || !UP_BRANCH_RE.test(b.name)) continue;
-    const tip = b.commit && b.commit.sha;
-    if (!tip) continue;
+  // fallback: REST API, paginated + ETag
+  const out = [];
+  for (let page = 1; page <= 30; page++) {
+    const h = {};
+    if (page === 1 && pollState.listEtag) h['If-None-Match'] = pollState.listEtag;
+    const r = await api(`/repos/${REPO}/branches?per_page=100&page=${page}`, { headers: h });
+    if (!r) return null;
+    if (r.status === 304) return null;
+    if (!r.ok) { log('pollUp branches status', r.status); await sleep(2000); return null; }
+    if (page === 1) { const etag = r.headers.get('etag'); if (etag) pollState.listEtag = etag; }
+    const arr = await r.json();
+    if (!Array.isArray(arr) || !arr.length) break;
+    for (const b of arr) if (b && b.name && UP_BRANCH_RE.test(b.name) && b.commit && b.commit.sha) out.push({ name: b.name, tip: b.commit.sha });
+    if (arr.length < 100) break;
+  }
+  return out;
+}
+
+async function pollUp() {
+  const list = await listUpBranches();
+  if (!list) return;
+  for (const { name, tip } of list) {
     // proactively open a pool connection for every miner branch (so login responses are ready
     // even before the miner sends anything; avoids deadlock after relay restarts)
-    if (!conns.has(b.name)) getConn(b.name);
-    const st = (pollState.branches[b.name] ||= { sha: null, lastSeq: 0, init: false });
+    if (!conns.has(name)) getConn(name);
+    const st = (pollState.branches[name] ||= { sha: null, lastSeq: 0, init: false });
     if (st.sha === tip) continue;
-    const obj = await fetchUpFile(b.name);
+    const obj = await fetchUpFile(name);
     if (!obj) continue;
     st.sha = tip;
     const all = Array.isArray(obj.lines) ? obj.lines : [];
     if (!st.init) {
       st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
       st.init = true;
-      log('up baseline', b.name, st.lastSeq);
+      log('up baseline', name, st.lastSeq);
       continue;
     }
     const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b2) => a.s - b2.s);
@@ -395,15 +415,15 @@ async function pollUp() {
     st.lastSeq = fresh[fresh.length - 1].s;
     for (const x of fresh) {
       try {
-        await onMinerLine(b.name, Buffer.from(x.d, 'base64').toString('utf8'));
+        await onMinerLine(name, Buffer.from(x.d, 'base64').toString('utf8'));
       } catch {}
     }
   }
 }
 
 // ---- main ----
-log('relay start', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8');
+log('relay start v8.4', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.4');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
