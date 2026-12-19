@@ -435,8 +435,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.9', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.9');
+log('relay start v8.10', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.10');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
@@ -473,7 +473,7 @@ while (Date.now() - startedAt < MAX_MIN * 60000) {
     log('pollUp err', e.message);
   }
   lastLoop = Date.now();
-  await sleep(300);
+  await sleep(700);
 }
 log('max minutes reached, exiting');
 process.exit(0);
