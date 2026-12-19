@@ -6,7 +6,6 @@
 //         target branch (or '*' for broadcast). Sandbox ghds only consume lines for their branch.
 // Self-dispatches the next run to stay continuously online.
 import net from 'node:net';
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileP = promisify(execFile);
@@ -436,8 +435,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.16', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.16');
+log('relay start v8.10', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.10');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
@@ -474,7 +473,7 @@ while (Date.now() - startedAt < MAX_MIN * 60000) {
     log('pollUp err', e.message);
   }
   lastLoop = Date.now();
-  await sleep(1000);
+  await sleep(700);
 }
 log('max minutes reached, exiting');
 process.exit(0);
