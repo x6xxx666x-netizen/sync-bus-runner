@@ -436,8 +436,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.15-clean', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.15-clean');
+log('relay start v8.16', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.16');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
