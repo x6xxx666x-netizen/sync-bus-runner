@@ -128,7 +128,7 @@ let downBusy = false;
 let downTimer = null;
 let downBlockedUntil = 0;
 let lastDownPost = 0;
-const DOWN_MIN_GAP = 900;
+const DOWN_MIN_GAP = 3000;
 
 async function loadDown() {
   const g = await api(`/repos/${REPO}/contents/${DOWN_FILE}?ref=${DOWN_BRANCH}`, { headers: { Accept: 'application/vnd.github.raw' } });
@@ -426,8 +426,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.6', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.6');
+log('relay start v8.7', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.7');
 dispatchNext();
 setInterval(() => {
   if (!dispatched) dispatchNext();
