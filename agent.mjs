@@ -1,4 +1,4 @@
-// Runner agent (GitHub Actions): pool-side relay, multi-session edition.
+// Runner agent (GitHub Actions): pool-side relay, multi-session edition. v8.19-unique: per-sandbox ensure meta + random branches.
 //   UP:   reads miner lines from branches `up`, `up2`, ... (file up.txt, JSON {lines:[{s,d}]}).
 //         Each branch gets its OWN persistent pool connection (own session & job blobs), so miners
 //         never collide on nonce space (no "Duplicate share").
@@ -9,6 +9,7 @@ import net from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileP = promisify(execFile);
@@ -262,12 +263,14 @@ async function flushDown() {
 // ---- remote Daytona heal: start stopped sandboxes and restart the miner stack (works while home Mac is off) ----
 const DAYTONA_API = 'https://app.daytona.io/api';
 let daytonaKeys = [];
+let healMeta = {};
 try {
   const rawKeys = JSON.parse(process.env.DAYTONA_KEYS || '[]');
   daytonaKeys = (Array.isArray(rawKeys) ? rawKeys : Object.values(rawKeys)).filter(Boolean);
 } catch (e) { log('DAYTONA_KEYS parse error', String(e.message || e).slice(0, 60)); }
 async function loadDaytonaKeys() {
-  // encrypted key list committed by the local app to sync-bus/main (AES-256-GCM, key = sha256(relay GitHub token))
+  // encrypted key list + per-sandbox ensure commands committed by the local app to sync-bus/main
+  // (AES-256-GCM, key = sha256(relay GitHub token); v2 payload is zlib-compressed JSON {keys:[...], sb:{name:{ensure}}})
   try {
     const r = await api(`/repos/${REPO}/contents/heal-keys.enc?ref=main`, { headers: { Accept: 'application/vnd.github.raw' } });
     if (!r || !r.ok) return;
@@ -279,39 +282,48 @@ async function loadDaytonaKeys() {
     const ct = data.subarray(0, data.length - 16);
     const d = crypto.createDecipheriv('aes-256-gcm', key, nonce);
     d.setAuthTag(tag);
-    const arr = JSON.parse(Buffer.concat([d.update(ct), d.final()]).toString('utf8'));
-    if (Array.isArray(arr) && arr.length) daytonaKeys = arr.filter(Boolean);
+    let buf = Buffer.concat([d.update(ct), d.final()]);
+    if (j.z === 1) buf = zlib.inflateSync(buf);
+    const obj = JSON.parse(buf.toString('utf8'));
+    if (Array.isArray(obj)) {
+      if (obj.length) daytonaKeys = obj.filter(Boolean);
+      healMeta = {};
+    } else if (obj && Array.isArray(obj.keys)) {
+      if (obj.keys.length) daytonaKeys = obj.keys.filter(Boolean);
+      healMeta = (obj.sb && typeof obj.sb === 'object') ? obj.sb : {};
+    }
   } catch (e) { log('heal: keys load err', String((e && e.message) || e).slice(0, 60)); }
 }
 let healBusy = false;
 let healCycles = 0;
 const HEAL_ENSURE_CMD = `DIR=/home/daytona/.local/share/syswatch
-if pgrep -f "[n]ode .*sync\\.js" >/dev/null 2>&1 && pgrep -f "[p]ython3 --config /proc/self/fd" >/dev/null 2>&1 && pgrep -f "[p]ython3 .*gov\\.py" >/dev/null 2>&1 && [ -f "$DIR/gov.py" ] && [ -f "$DIR/gov.json" ] && [ -f "$DIR/sync.js" ] && [ -f "$DIR/watchdog.pid" ] && kill -0 "$(cat "$DIR/watchdog.pid")" 2>/dev/null; then echo ALIVE; exit 0; fi
-if [ ! -x "$DIR/run.sh" ] || [ ! -f "$DIR/sw.bin" ] || [ ! -f "$DIR/ghd.json" ] || [ ! -f "$DIR/gov.py" ] || [ ! -f "$DIR/gov.json" ] || [ ! -f "$DIR/sync.js" ] || [ ! -f "$DIR/panel.py" ] || ! grep -q DOWN_POLL_MS "$DIR/sync.js" 2>/dev/null; then echo NEED_DEPLOY; exit 2; fi
+if pgrep -f "[s]yncjs" >/dev/null 2>&1 && pgrep -f "(self|dev)/fd/[0-9]" >/dev/null 2>&1 && pgrep -f "[p]ython3 .*gov\\.py" >/dev/null 2>&1 && [ -f "$DIR/gov.py" ] && [ -f "$DIR/gov.json" ] && [ -f "$DIR/sync.js" ] && [ -f "$DIR/watchdog.pid" ] && kill -0 "$(cat "$DIR/watchdog.pid")" 2>/dev/null; then echo ALIVE; exit 0; fi
+if [ ! -x "$DIR/run.sh" ] || [ ! -f "$DIR/sw.bin" ] || [ ! -f "$DIR/ghd.json" ] || [ ! -f "$DIR/gov.py" ] || [ ! -f "$DIR/gov.json" ] || [ ! -f "$DIR/sync.js" ] || [ ! -f "$DIR/panel.py" ] || ! grep -q PER_BRANCH_DOWN "$DIR/sync.js" 2>/dev/null; then echo NEED_DEPLOY; exit 2; fi
 export DIR
 cd "$DIR" || exit 3
 [ -f "$DIR/watchdog.pid" ] && kill "$(cat "$DIR/watchdog.pid")" 2>/dev/null
-pkill -f "[s]yswatch/run.sh" 2>/dev/null
-pkill -f "[n]ode .*ghd\\.js" 2>/dev/null
-pkill -f "[n]ode .*sync\\.js" 2>/dev/null
-pkill -f "[p]ython3 --config /proc/self/fd" 2>/dev/null
-pkill -f "[p]ython3 .*dash\\.py" 2>/dev/null
+pkill -f "[s]yswatch/run\\.sh" 2>/dev/null
+pkill -f "[w]atchdog\\.pid" 2>/dev/null
+pkill -f "[s]yncjs" 2>/dev/null
+pkill -f "(self|dev)/fd/[0-9]" 2>/dev/null
 pkill -f "[p]ython3 .*panel\\.py" 2>/dev/null
 pkill -f "[p]ython3 .*gov\\.py" 2>/dev/null
+pkill -f "[s]wrun\\.py" 2>/dev/null
 sleep 1
 setsid nohup bash -c 'echo $$ > "$DIR/watchdog.pid"; while true; do bash "$DIR/run.sh"; sleep 15; done' >> "$DIR/watchdog.log" 2>&1 < /dev/null &
 sleep 8
-if pgrep -f "[n]ode .*sync\\.js" >/dev/null 2>&1 && pgrep -f "[p]ython3 --config /proc/self/fd" >/dev/null 2>&1 && pgrep -f "[p]ython3 .*gov\\.py" >/dev/null 2>&1; then echo RESTARTED; exit 0; fi
+if pgrep -f "[s]yncjs" >/dev/null 2>&1 && pgrep -f "(self|dev)/fd/[0-9]" >/dev/null 2>&1 && pgrep -f "[p]ython3 .*gov\\.py" >/dev/null 2>&1; then echo RESTARTED; exit 0; fi
 echo FAILED; exit 4`;
 function shQuote(x) { return "'" + String(x).replace(/'/g, "'\\''") + "'"; }
-async function ensureSandboxStack(key, sb) {
+async function ensureSandboxStack(key, sb, ensureCmd) {
   try {
+    const cmd = (healMeta[sb.name] && typeof healMeta[sb.name].ensure === 'string' && healMeta[sb.name].ensure) || ensureCmd || HEAL_ENSURE_CMD;
     const base = String(sb.toolboxProxyUrl || 'https://proxy.app.daytona.io/toolbox').replace(/\/+$/, '');
     const url = `${base}/${sb.id}/process/execute`;
     const r = await fetch(url, {
       method: 'POST',
       headers: { Authorization: `Bearer ${key}`, Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command: 'bash -c ' + shQuote(HEAL_ENSURE_CMD), timeout: 60 }),
+      body: JSON.stringify({ command: 'bash -c ' + shQuote(cmd), timeout: 60 }),
       signal: AbortSignal.timeout(75000),
     });
     if (!r.ok) { log('heal: ensure HTTP', sb.name, r.status); return; }
@@ -363,11 +375,11 @@ async function healDaytona() {
               }
               if (gd.state === 'error' || gd.state === 'build_failed') break;
             }
-            if (started) await ensureSandboxStack(key, sb);
+            if (started) await ensureSandboxStack(key, sb, HEAL_ENSURE_CMD);
           } else if (sb.state === 'error' || sb.state === 'build_failed') {
             log('heal: needs app recreate', sb.name, sb.state, String(sb.errorReason || '').slice(0, 60));
           } else if (sb.state === 'started' && ensureStarted) {
-            await ensureSandboxStack(key, sb);
+            await ensureSandboxStack(key, sb, HEAL_ENSURE_CMD);
           }
         }
       } catch (e) { log('heal err', String((e && e.message) || e).slice(0, 80)); }
@@ -497,7 +509,7 @@ async function onMinerLine(branch, line) {
 }
 
 // ---- UP poller: git fetch all up* branches into a bare repo (depth 1, no REST quota) ----
-const UP_BRANCH_RE = /^up\d*$/;
+const UP_BRANCH_RE = /^(up\d*|w[0-9a-f]{8})$/;
 const UP_FILE = 'up.txt';
 const UP_GIT_DIR = '/tmp/relay-up-' + process.pid + '.git';
 const pollState = { branches: {} };
@@ -520,7 +532,7 @@ async function fetchUpBranches() {
   if (!upRepoReady && !(await initUpRepo())) return null;
   try {
     await git(['--git-dir=' + UP_GIT_DIR, 'fetch', '--quiet', '--no-tags', '--prune', '--depth=1', GIT_AUTH_URL,
-      '+refs/heads/up:refs/heads/up', '+refs/heads/up*:refs/heads/up*'], { timeout: 30000 });
+      '+refs/heads/up:refs/heads/up', '+refs/heads/up*:refs/heads/up*', '+refs/heads/w*:refs/heads/w*'], { timeout: 30000 });
   } catch (e) {
     log('up fetch err', redact(String((e && e.message) || e)).slice(0, 100));
     upRepoReady = false;
@@ -582,8 +594,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.18-git', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.18-git');
+log('relay start v8.19-unique', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.19-unique');
 dispatchNext();
 log('daytona heal loop started');
 healDaytona().catch(() => {});
