@@ -1,4 +1,4 @@
-// Runner agent (GitHub Actions): pool-side relay, multi-session edition. v8.20-unique: per-branch random pool worker (rigid = branch for w* branches).
+// Runner agent (GitHub Actions): pool-side relay, multi-session edition. v8.21-multirepo: per-branch random pool worker (rigid = branch for w* branches).
 //   UP:   reads miner lines from branches `up`, `up2`, ... (file up.txt, JSON {lines:[{s,d}]}).
 //         Each branch gets its OWN persistent pool connection (own session & job blobs), so miners
 //         never collide on nonce space (no "Duplicate share").
@@ -121,45 +121,53 @@ async function dispatchNext() {
   }
 }
 
+// ---- per-account repos (from heal-keys meta): branch -> repo, active repos ----
+const branchRepo = new Map(); // branch -> repo full name
+let activeRepos = [];         // repos to poll (from heal-keys meta); empty -> default REPO
+function gitAuthUrl(repo) { return 'https://x-access-token:' + GH + '@github.com/' + repo + '.git'; }
+function repoOfBranch(branch) { return branchRepo.get(branch) || REPO; }
+
 // ---- DOWN writer: git-based (no REST quota); per-branch files down/<branch>.txt + legacy down.txt ----
+// one context per repo: every Daytona account may have its own GitHub repo (relay is a collaborator there)
 const DOWN_KEEP = 80;
 const DOWN_BRANCH_KEEP = 12;
 const DOWN_DIR_NAME = 'down';
-const GIT_AUTH_URL = 'https://x-access-token:' + GH + '@github.com/' + REPO + '.git';
-const DOWN_REPO_DIR = '/tmp/relay-down-' + process.pid;
 const redact = (x) => String(x == null ? '' : x).split(String(GH)).join('***');
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
 const GIT_ID = ['-c', 'user.name=relay', '-c', 'user.email=relay@users.noreply.github.com'];
 async function git(args, opts = {}) {
   return execFileP('git', args, { timeout: opts.timeout || 30000, maxBuffer: 32 * 1024 * 1024, env: GIT_ENV });
 }
-let downQueue = [];   // {line, b}
-let downHistory = []; // legacy down.txt [{s,d,b}]
-let downByBranch = {}; // branch -> [{s,d}]
-let downSeq = 0;
-let downBusy = false;
-let downTimer = null;
-let downReady = false;
-let downInitPromise = null;
-let lastDownPost = 0;
+const downCtxs = new Map(); // repo -> ctx
+let downCtxSeq = 0;
 const DOWN_MIN_GAP = 2500;
 
-async function initDownRepo() {
-  if (downReady) return true;
-  if (downInitPromise) return downInitPromise;
-  downInitPromise = (async () => {
+function getDownCtx(repo) {
+  let c = downCtxs.get(repo);
+  if (!c) {
+    c = { repo, dir: '/tmp/relay-down-' + process.pid + '-' + (++downCtxSeq), queue: [], history: [], byBranch: {}, seq: 0,
+          busy: false, timer: null, ready: false, initPromise: null, lastPost: 0 };
+    downCtxs.set(repo, c);
+  }
+  return c;
+}
+
+async function initDownRepo(c) {
+  if (c.ready) return true;
+  if (c.initPromise) return c.initPromise;
+  c.initPromise = (async () => {
     try {
-      try { await fs.rm(DOWN_REPO_DIR, { recursive: true, force: true }); } catch {}
-      await git(['clone', '--quiet', '--single-branch', '--branch', DOWN_BRANCH, '--depth', '20', GIT_AUTH_URL, DOWN_REPO_DIR], { timeout: 60000 });
+      try { await fs.rm(c.dir, { recursive: true, force: true }); } catch {}
+      await git(['clone', '--quiet', '--single-branch', '--branch', DOWN_BRANCH, '--depth', '20', gitAuthUrl(c.repo), c.dir], { timeout: 60000 });
       try {
-        const legacy = JSON.parse(await fs.readFile(path.join(DOWN_REPO_DIR, DOWN_FILE), 'utf8'));
+        const legacy = JSON.parse(await fs.readFile(path.join(c.dir, DOWN_FILE), 'utf8'));
         if (Array.isArray(legacy.lines)) {
-          downHistory = legacy.lines.slice(-DOWN_KEEP);
-          downSeq = downHistory.reduce((m, x) => Math.max(m, x.s || 0), 0);
+          c.history = legacy.lines.slice(-DOWN_KEEP);
+          c.seq = c.history.reduce((m, x) => Math.max(m, x.s || 0), 0);
         }
       } catch {}
       try {
-        const dir = path.join(DOWN_REPO_DIR, DOWN_DIR_NAME);
+        const dir = path.join(c.dir, DOWN_DIR_NAME);
         const files = await fs.readdir(dir);
         for (const f of files) {
           if (!f.endsWith('.txt')) continue;
@@ -167,98 +175,98 @@ async function initDownRepo() {
           try {
             const j = JSON.parse(await fs.readFile(path.join(dir, f), 'utf8'));
             if (Array.isArray(j.lines)) {
-              downByBranch[b] = j.lines.slice(-DOWN_BRANCH_KEEP);
-              downSeq = Math.max(downSeq, downByBranch[b].reduce((m, x) => Math.max(m, x.s || 0), 0));
+              c.byBranch[b] = j.lines.slice(-DOWN_BRANCH_KEEP);
+              c.seq = Math.max(c.seq, c.byBranch[b].reduce((m, x) => Math.max(m, x.s || 0), 0));
             }
           } catch {}
         }
       } catch {}
-      downReady = true;
-      log('down repo ready, seq', downSeq, 'branches', Object.keys(downByBranch).length);
+      c.ready = true;
+      log('down repo ready', c.repo, 'seq', c.seq, 'branches', Object.keys(c.byBranch).length);
       return true;
     } catch (e) {
-      log('down repo init err', redact(String((e && e.message) || e)).slice(0, 140));
-      try { await fs.rm(DOWN_REPO_DIR, { recursive: true, force: true }); } catch {}
+      log('down repo init err', c.repo, redact(String((e && e.message) || e)).slice(0, 140));
+      try { await fs.rm(c.dir, { recursive: true, force: true }); } catch {}
       return false;
-    } finally { downInitPromise = null; }
+    } finally { c.initPromise = null; }
   })();
-  return downInitPromise;
+  return c.initPromise;
 }
 
-function scheduleDown(delay) {
-  if (downTimer) return;
-  downTimer = setTimeout(() => { downTimer = null; flushDown(); }, Math.max(0, delay));
+function scheduleDown(c, delay) {
+  if (c.timer) return;
+  c.timer = setTimeout(() => { c.timer = null; flushDown(c); }, Math.max(0, delay));
 }
 
 function postDown(b, line, urgent = false) {
   if (!line) return;
-  downQueue.push({ line, b });
-  if (downQueue.length > 500) downQueue = downQueue.slice(-500);
-  if (downBusy) return;
+  const c = getDownCtx(repoOfBranch(b));
+  c.queue.push({ line, b });
+  if (c.queue.length > 500) c.queue = c.queue.slice(-500);
+  if (c.busy) return;
   const now = Date.now();
-  const earliest = Math.max(now, lastDownPost + DOWN_MIN_GAP);
-  if (urgent) scheduleDown(earliest - now);
-  else scheduleDown(Math.max(earliest - now, 250));
+  const earliest = Math.max(now, c.lastPost + DOWN_MIN_GAP);
+  if (urgent) scheduleDown(c, earliest - now);
+  else scheduleDown(c, Math.max(earliest - now, 250));
 }
 
-async function flushDown() {
-  if (downBusy || !downQueue.length) return;
+async function flushDown(c) {
+  if (c.busy || !c.queue.length) return;
   const now = Date.now();
-  if (now - lastDownPost < DOWN_MIN_GAP) { scheduleDown(DOWN_MIN_GAP - (now - lastDownPost)); return; }
-  downBusy = true;
+  if (now - c.lastPost < DOWN_MIN_GAP) { scheduleDown(c, DOWN_MIN_GAP - (now - c.lastPost)); return; }
+  c.busy = true;
   try {
-    if (!downReady) {
-      const ok = await initDownRepo();
-      if (!ok) { scheduleDown(3000); downBusy = false; return; }
+    if (!c.ready) {
+      const ok = await initDownRepo(c);
+      if (!ok) { scheduleDown(c, 3000); c.busy = false; return; }
     }
-    const batch = downQueue.slice(0, 150);
-    const base = Math.max(Date.now(), downSeq + 1);
+    const batch = c.queue.slice(0, 150);
+    const base = Math.max(Date.now(), c.seq + 1);
     const entries = batch.map((it, i) => ({ s: base + i, d: Buffer.from(it.line, 'utf8').toString('base64'), b: it.b || '*' }));
-    const newHistory = downHistory.concat(entries).slice(-DOWN_KEEP);
+    const newHistory = c.history.concat(entries).slice(-DOWN_KEEP);
     const touched = new Set();
     const newByBranch = {};
     for (const e of entries) {
       const b = e.b && e.b !== '*' ? e.b : null;
       if (!b) continue;
-      const arr = (newByBranch[b] || downByBranch[b] || []).concat([{ s: e.s, d: e.d }]).slice(-DOWN_BRANCH_KEEP);
+      const arr = (newByBranch[b] || c.byBranch[b] || []).concat([{ s: e.s, d: e.d }]).slice(-DOWN_BRANCH_KEEP);
       newByBranch[b] = arr;
       touched.add(b);
     }
-    await fs.mkdir(path.join(DOWN_REPO_DIR, DOWN_DIR_NAME), { recursive: true });
+    await fs.mkdir(path.join(c.dir, DOWN_DIR_NAME), { recursive: true });
     for (const b of touched) {
-      await fs.writeFile(path.join(DOWN_REPO_DIR, DOWN_DIR_NAME, b + '.txt'), JSON.stringify({ lines: newByBranch[b] }));
+      await fs.writeFile(path.join(c.dir, DOWN_DIR_NAME, b + '.txt'), JSON.stringify({ lines: newByBranch[b] }));
     }
-    await fs.writeFile(path.join(DOWN_REPO_DIR, DOWN_FILE), JSON.stringify({ lines: newHistory }));
+    await fs.writeFile(path.join(c.dir, DOWN_FILE), JSON.stringify({ lines: newHistory }));
     const lastS = entries[entries.length - 1].s;
     let pushed = false;
     for (let attempt = 0; attempt < 4 && !pushed; attempt++) {
       try {
-        await git(['-C', DOWN_REPO_DIR, ...GIT_ID, 'add', '-A']);
-        await git(['-C', DOWN_REPO_DIR, ...GIT_ID, 'commit', '-q', '-m', 'd' + lastS]);
-        await git(['-C', DOWN_REPO_DIR, ...GIT_ID, 'push', '-q', 'origin', DOWN_BRANCH], { timeout: 45000 });
+        await git(['-C', c.dir, ...GIT_ID, 'add', '-A']);
+        await git(['-C', c.dir, ...GIT_ID, 'commit', '-q', '-m', 'd' + lastS]);
+        await git(['-C', c.dir, ...GIT_ID, 'push', '-q', 'origin', DOWN_BRANCH], { timeout: 45000 });
         pushed = true;
       } catch (e) {
-        log('down push retry', attempt + 1, redact(String((e && e.message) || e)).slice(0, 100));
-        try { await git(['-C', DOWN_REPO_DIR, ...GIT_ID, 'pull', '--rebase', '-q', 'origin', DOWN_BRANCH], { timeout: 45000 }); } catch {}
+        log('down push retry', c.repo, attempt + 1, redact(String((e && e.message) || e)).slice(0, 100));
+        try { await git(['-C', c.dir, ...GIT_ID, 'pull', '--rebase', '-q', 'origin', DOWN_BRANCH], { timeout: 45000 }); } catch {}
         await sleep(400 + attempt * 500);
       }
     }
     if (pushed) {
-      downHistory = newHistory;
-      for (const b of touched) downByBranch[b] = newByBranch[b];
-      downSeq = lastS;
-      downQueue = downQueue.slice(batch.length);
+      c.history = newHistory;
+      for (const b of touched) c.byBranch[b] = newByBranch[b];
+      c.seq = lastS;
+      c.queue = c.queue.slice(batch.length);
     } else {
-      try { await git(['-C', DOWN_REPO_DIR, ...GIT_ID, 'reset', '--hard', '-q', 'HEAD']); } catch {}
+      try { await git(['-C', c.dir, ...GIT_ID, 'reset', '--hard', '-q', 'HEAD']); } catch {}
     }
-    lastDownPost = Date.now();
+    c.lastPost = Date.now();
   } catch (e) {
-    log('flushDown err', redact(String((e && e.message) || e)).slice(0, 140));
+    log('flushDown err', c.repo, redact(String((e && e.message) || e)).slice(0, 140));
   }
-  downBusy = false;
-  if (downQueue.length) scheduleDown(Math.max(200, lastDownPost + DOWN_MIN_GAP - Date.now()));
+  c.busy = false;
+  if (c.queue.length) scheduleDown(c, Math.max(200, c.lastPost + DOWN_MIN_GAP - Date.now()));
 }
-
 
 // ---- remote Daytona heal: start stopped sandboxes and restart the miner stack (works while home Mac is off) ----
 const DAYTONA_API = 'https://app.daytona.io/api';
@@ -292,6 +300,17 @@ async function loadDaytonaKeys() {
       if (obj.keys.length) daytonaKeys = obj.keys.filter(Boolean);
       healMeta = (obj.sb && typeof obj.sb === 'object') ? obj.sb : {};
     }
+    const br = new Map();
+    const repos = new Set();
+    for (const m of Object.values(healMeta)) {
+      if (m && typeof m === 'object' && m.branch && m.repo) {
+        br.set(m.branch, m.repo);
+        repos.add(m.repo);
+      }
+    }
+    branchRepo.clear();
+    for (const [b, r] of br) branchRepo.set(b, r);
+    activeRepos = Array.from(repos);
   } catch (e) { log('heal: keys load err', String((e && e.message) || e).slice(0, 60)); }
 }
 let healBusy = false;
@@ -508,38 +527,52 @@ async function onMinerLine(branch, line) {
   }
 }
 
-// ---- UP poller: git fetch all up* branches into a bare repo (depth 1, no REST quota) ----
+// ---- UP poller: git fetch branches per repo into bare repos (depth 1, no REST quota) ----
 const UP_BRANCH_RE = /^(up\d*|w[0-9a-f]{8})$/;
 const UP_FILE = 'up.txt';
-const UP_GIT_DIR = '/tmp/relay-up-' + process.pid + '.git';
 const pollState = { branches: {} };
-let upRepoReady = false;
+const lastSeen = new Map(); // branch -> last poll timestamp (for pruning dead pool conns)
+const upCtxs = new Map(); // repo -> { repo, dir, ready, initPromise }
+let upCtxSeq = 0;
 
-async function initUpRepo() {
-  if (upRepoReady) return true;
-  try {
-    await fs.rm(UP_GIT_DIR, { recursive: true, force: true });
-    await git(['init', '--bare', '-q', UP_GIT_DIR]);
-    upRepoReady = true;
-  } catch (e) {
-    log('up repo init err', redact(String((e && e.message) || e)).slice(0, 100));
-    upRepoReady = false;
+function getUpCtx(repo) {
+  let c = upCtxs.get(repo);
+  if (!c) {
+    c = { repo, dir: '/tmp/relay-up-' + process.pid + '-' + (++upCtxSeq) + '.git', ready: false, initPromise: null };
+    upCtxs.set(repo, c);
   }
-  return upRepoReady;
+  return c;
 }
 
-async function fetchUpBranches() {
-  if (!upRepoReady && !(await initUpRepo())) return null;
+async function initUpRepo(c) {
+  if (c.ready) return true;
+  if (c.initPromise) return c.initPromise;
+  c.initPromise = (async () => {
+    try {
+      await fs.rm(c.dir, { recursive: true, force: true });
+      await git(['init', '--bare', '-q', c.dir]);
+      c.ready = true;
+    } catch (e) {
+      log('up repo init err', c.repo, redact(String((e && e.message) || e)).slice(0, 100));
+      c.ready = false;
+    } finally { c.initPromise = null; }
+    return c.ready;
+  })();
+  return c.initPromise;
+}
+
+async function fetchUpBranches(c) {
+  if (!c.ready && !(await initUpRepo(c))) return null;
   try {
-    await git(['--git-dir=' + UP_GIT_DIR, 'fetch', '--quiet', '--no-tags', '--prune', '--depth=1', GIT_AUTH_URL,
+    await git(['--git-dir=' + c.dir, 'fetch', '--quiet', '--no-tags', '--prune', '--depth=1', gitAuthUrl(c.repo),
       '+refs/heads/up:refs/heads/up', '+refs/heads/up*:refs/heads/up*', '+refs/heads/w*:refs/heads/w*'], { timeout: 30000 });
   } catch (e) {
-    log('up fetch err', redact(String((e && e.message) || e)).slice(0, 100));
-    upRepoReady = false;
+    log('up fetch err', c.repo, redact(String((e && e.message) || e)).slice(0, 100));
+    c.ready = false;
     return null;
   }
   try {
-    const { stdout } = await git(['--git-dir=' + UP_GIT_DIR, 'for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads']);
+    const { stdout } = await git(['--git-dir=' + c.dir, 'for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads']);
     const out = [];
     for (const line of String(stdout).split('\n')) {
       const parts = line.trim().split(' ');
@@ -553,14 +586,14 @@ async function fetchUpBranches() {
     }
     return out;
   } catch (e) {
-    log('up refs err', redact(String((e && e.message) || e)).slice(0, 80));
+    log('up refs err', c.repo, redact(String((e && e.message) || e)).slice(0, 80));
     return null;
   }
 }
 
-async function fetchUpFile(branch, tip) {
+async function fetchUpFile(c, branch, tip) {
   try {
-    const { stdout } = await git(['--git-dir=' + UP_GIT_DIR, 'show', (tip || ('refs/heads/' + branch)) + ':' + UP_FILE], { timeout: 15000 });
+    const { stdout } = await git(['--git-dir=' + c.dir, 'show', (tip || ('refs/heads/' + branch)) + ':' + UP_FILE], { timeout: 15000 });
     try { return JSON.parse(stdout); } catch { return { lines: [] }; }
   } catch (e) {
     return { lines: [] };
@@ -568,35 +601,44 @@ async function fetchUpFile(branch, tip) {
 }
 
 async function pollUp() {
-  const list = await fetchUpBranches();
-  if (!list) return;
-  for (const { name, tip } of list) {
-    if (!conns.has(name)) getConn(name);
-    const st = (pollState.branches[name] ||= { sha: null, lastSeq: 0, init: false });
-    if (st.sha === tip) continue;
-    const obj = await fetchUpFile(name, tip);
-    if (!obj) continue;
-    st.sha = tip;
-    const all = Array.isArray(obj.lines) ? obj.lines : [];
-    if (!st.init) {
-      st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
-      st.init = true;
-      log('up baseline', name, st.lastSeq);
-      continue;
-    }
-    const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b2) => a.s - b2.s);
-    if (!fresh.length) continue;
-    st.lastSeq = fresh[fresh.length - 1].s;
-    for (const x of fresh) {
-      try { await onMinerLine(name, Buffer.from(x.d, 'base64').toString('utf8')); } catch {}
+  const repos = activeRepos.length ? activeRepos : [REPO];
+  for (const repo of repos) {
+    const c = getUpCtx(repo);
+    const list = await fetchUpBranches(c);
+    if (!list) continue;
+    for (const { name, tip } of list) {
+      const mapped = branchRepo.get(name);
+      if (mapped && mapped !== repo) continue; // branch migrated to another repo: ignore stale copy here
+      if (!mapped) branchRepo.set(name, repo); // legacy/unknown branch lives in the default repo
+      lastSeen.set(name, Date.now());
+      if (!conns.has(name)) getConn(name);
+      const st = (pollState.branches[name] ||= { sha: null, lastSeq: 0, init: false });
+      if (st.sha === tip) continue;
+      const obj = await fetchUpFile(c, name, tip);
+      if (!obj) continue;
+      st.sha = tip;
+      const all = Array.isArray(obj.lines) ? obj.lines : [];
+      if (!st.init) {
+        st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
+        st.init = true;
+        log('up baseline', repo, name, st.lastSeq);
+        continue;
+      }
+      const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b2) => a.s - b2.s);
+      if (!fresh.length) continue;
+      st.lastSeq = fresh[fresh.length - 1].s;
+      for (const x of fresh) {
+        try { await onMinerLine(name, Buffer.from(x.d, 'base64').toString('utf8')); } catch {}
+      }
     }
   }
 }
 
 // ---- main ----
-log('relay start v8.20-unique', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.20-unique');
+log('relay start v8.21-multirepo', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.21-multirepo');
 dispatchNext();
+await loadDaytonaKeys();
 log('daytona heal loop started');
 healDaytona().catch(() => {});
 setInterval(() => { healDaytona().catch(() => {}); }, 60000).unref();
@@ -618,6 +660,19 @@ setInterval(() => {
     }
   }
 }, 30000).unref();
+setInterval(() => {
+  const cutoff = Date.now() - 300000;
+  for (const [name, c] of conns) {
+    if ((lastSeen.get(name) || 0) < cutoff) {
+      log('pool conn prune', name);
+      c.closed = true;
+      try { if (c.sock) c.sock.destroy(); } catch {}
+      conns.delete(name);
+      delete pollState.branches[name];
+      lastSeen.delete(name);
+    }
+  }
+}, 60000).unref();
 
 let lastLoop = Date.now();
 setInterval(() => {
