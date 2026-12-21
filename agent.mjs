@@ -1,4 +1,4 @@
-// Runner agent (GitHub Actions): pool-side relay, multi-session edition. v8.21-multirepo: per-branch random pool worker (rigid = branch for w* branches).
+// Runner agent (GitHub Actions): pool-side relay, multi-session edition. v8.21-multirepo2: per-branch random pool worker (rigid = branch for w* branches).
 //   UP:   reads miner lines from branches `up`, `up2`, ... (file up.txt, JSON {lines:[{s,d}]}).
 //         Each branch gets its OWN persistent pool connection (own session & job blobs), so miners
 //         never collide on nonce space (no "Duplicate share").
@@ -538,7 +538,7 @@ let upCtxSeq = 0;
 function getUpCtx(repo) {
   let c = upCtxs.get(repo);
   if (!c) {
-    c = { repo, dir: '/tmp/relay-up-' + process.pid + '-' + (++upCtxSeq) + '.git', ready: false, initPromise: null };
+    c = { repo, dir: '/tmp/relay-up-' + process.pid + '-' + (++upCtxSeq) + '.git', ready: false, initPromise: null, retryAt: 0 };
     upCtxs.set(repo, c);
   }
   return c;
@@ -562,15 +562,18 @@ async function initUpRepo(c) {
 }
 
 async function fetchUpBranches(c) {
+  if (c.retryAt && Date.now() < c.retryAt) return null;
   if (!c.ready && !(await initUpRepo(c))) return null;
   try {
     await git(['--git-dir=' + c.dir, 'fetch', '--quiet', '--no-tags', '--prune', '--depth=1', gitAuthUrl(c.repo),
-      '+refs/heads/up:refs/heads/up', '+refs/heads/up*:refs/heads/up*', '+refs/heads/w*:refs/heads/w*'], { timeout: 30000 });
+      '+refs/heads/up*:refs/heads/up*', '+refs/heads/w*:refs/heads/w*'], { timeout: 30000 });
   } catch (e) {
-    log('up fetch err', c.repo, redact(String((e && e.message) || e)).slice(0, 100));
+    log('up fetch err', c.repo, redact(String((e && e.message) || e)).slice(-160));
     c.ready = false;
+    c.retryAt = Date.now() + 5000;
     return null;
   }
+  c.retryAt = 0;
   try {
     const { stdout } = await git(['--git-dir=' + c.dir, 'for-each-ref', '--format=%(refname:short) %(objectname)', 'refs/heads']);
     const out = [];
@@ -635,8 +638,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.21-multirepo', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.21-multirepo');
+log('relay start v8.21-multirepo2', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.21-multirepo2');
 dispatchNext();
 await loadDaytonaKeys();
 log('daytona heal loop started');
