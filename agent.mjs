@@ -140,7 +140,7 @@ async function git(args, opts = {}) {
 }
 const downCtxs = new Map(); // repo -> ctx
 let downCtxSeq = 0;
-const DOWN_MIN_GAP = 2500;
+const DOWN_MIN_GAP = 1200;
 
 function getDownCtx(repo) {
   let c = downCtxs.get(repo);
@@ -610,43 +610,49 @@ async function fetchUpFile(c, branch, tip) {
   }
 }
 
+async function pollRepoUp(repo) {
+  const c = getUpCtx(repo);
+  const list = await fetchUpBranches(c);
+  if (!list) return;
+  const jobs = [];
+  for (const { name, tip } of list) {
+    const mapped = branchRepo.get(name);
+    if (mapped && mapped !== repo) continue; // branch migrated to another repo: ignore stale copy here
+    if (!mapped) branchRepo.set(name, repo); // legacy/unknown branch lives in the default repo
+    lastSeen.set(name, Date.now());
+    if (!conns.has(name)) getConn(name);
+    const st = (pollState.branches[name] ||= { sha: null, lastSeq: 0, init: false });
+    if (st.sha === tip) continue;
+    jobs.push({ name, tip, st });
+  }
+  await Promise.all(jobs.map(async ({ name, tip, st }) => {
+    const obj = await fetchUpFile(c, name, tip);
+    if (!obj) return;
+    st.sha = tip;
+    const all = Array.isArray(obj.lines) ? obj.lines : [];
+    if (!st.init) {
+      st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
+      st.init = true;
+      log('up baseline', repo, name, st.lastSeq);
+      return;
+    }
+    const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b2) => a.s - b2.s);
+    if (!fresh.length) return;
+    st.lastSeq = fresh[fresh.length - 1].s;
+    for (const x of fresh) {
+      try { await onMinerLine(name, Buffer.from(x.d, 'base64').toString('utf8')); } catch {}
+    }
+  }));
+}
+
 async function pollUp() {
   const repos = activeRepos.length ? activeRepos : [REPO];
-  for (const repo of repos) {
-    const c = getUpCtx(repo);
-    const list = await fetchUpBranches(c);
-    if (!list) continue;
-    for (const { name, tip } of list) {
-      const mapped = branchRepo.get(name);
-      if (mapped && mapped !== repo) continue; // branch migrated to another repo: ignore stale copy here
-      if (!mapped) branchRepo.set(name, repo); // legacy/unknown branch lives in the default repo
-      lastSeen.set(name, Date.now());
-      if (!conns.has(name)) getConn(name);
-      const st = (pollState.branches[name] ||= { sha: null, lastSeq: 0, init: false });
-      if (st.sha === tip) continue;
-      const obj = await fetchUpFile(c, name, tip);
-      if (!obj) continue;
-      st.sha = tip;
-      const all = Array.isArray(obj.lines) ? obj.lines : [];
-      if (!st.init) {
-        st.lastSeq = all.reduce((m, x) => Math.max(m, x.s || 0), 0);
-        st.init = true;
-        log('up baseline', repo, name, st.lastSeq);
-        continue;
-      }
-      const fresh = all.filter((x) => (x.s || 0) > st.lastSeq).sort((a, b2) => a.s - b2.s);
-      if (!fresh.length) continue;
-      st.lastSeq = fresh[fresh.length - 1].s;
-      for (const x of fresh) {
-        try { await onMinerLine(name, Buffer.from(x.d, 'base64').toString('utf8')); } catch {}
-      }
-    }
-  }
+  await Promise.all(repos.map((r) => pollRepoUp(r).catch((e) => log('pollRepo err', r, String((e && e.message) || e).slice(0, 80)))));
 }
 
 // ---- main ----
-log('relay start v8.22-wallet', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.22-wallet');
+log('relay start v8.23-fast', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.23-fast');
 dispatchNext();
 await loadDaytonaKeys();
 log('daytona heal loop started');
@@ -700,7 +706,7 @@ while (Date.now() - startedAt < MAX_MIN * 60000) {
     log('pollUp err', e.message);
   }
   lastLoop = Date.now();
-  await sleep(300);
+  await sleep(150);
 }
 log('max minutes reached, exiting');
 process.exit(0);
