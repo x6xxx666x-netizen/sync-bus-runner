@@ -1,4 +1,4 @@
-// Runner agent (GitHub Actions): pool-side relay, multi-session edition. v8.19-unique: per-sandbox ensure meta + random branches.
+// Runner agent (GitHub Actions): pool-side relay, multi-session edition. v8.20-unique: per-branch random pool worker (rigid = branch for w* branches).
 //   UP:   reads miner lines from branches `up`, `up2`, ... (file up.txt, JSON {lines:[{s,d}]}).
 //         Each branch gets its OWN persistent pool connection (own session & job blobs), so miners
 //         never collide on nonce space (no "Duplicate share").
@@ -413,7 +413,7 @@ function connectPool(c) {
     s.write(
       JSON.stringify({
         method: 'login',
-        params: { login: WALLET, pass: 'x', agent: 'XMRig/6.27.0', rigid: RIGID + '-' + c.branch, algo: ['rx/0'] },
+        params: { login: WALLET, pass: 'x', agent: 'XMRig/6.27.0', rigid: (c.branch.startsWith('w') ? c.branch : RIGID + '-' + c.branch), algo: ['rx/0'] },
         id: 1,
         jsonrpc: '2.0',
       }) + '\n'
@@ -594,8 +594,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.19-unique', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.19-unique');
+log('relay start v8.20-unique', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.20-unique');
 dispatchNext();
 log('daytona heal loop started');
 healDaytona().catch(() => {});
