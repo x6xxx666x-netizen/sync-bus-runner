@@ -272,6 +272,7 @@ async function flushDown(c) {
 const DAYTONA_API = 'https://app.daytona.io/api';
 let daytonaKeys = [];
 let healMeta = {};
+let branchWallet = new Map(); // branch -> wallet address (per-key wallets from heal meta)
 try {
   const rawKeys = JSON.parse(process.env.DAYTONA_KEYS || '[]');
   daytonaKeys = (Array.isArray(rawKeys) ? rawKeys : Object.values(rawKeys)).filter(Boolean);
@@ -296,9 +297,15 @@ async function loadDaytonaKeys() {
     if (Array.isArray(obj)) {
       if (obj.length) daytonaKeys = obj.filter(Boolean);
       healMeta = {};
+      branchWallet = new Map();
     } else if (obj && Array.isArray(obj.keys)) {
       if (obj.keys.length) daytonaKeys = obj.keys.filter(Boolean);
       healMeta = (obj.sb && typeof obj.sb === 'object') ? obj.sb : {};
+      const bw = new Map();
+      for (const m of Object.values(healMeta)) {
+        if (m && typeof m.branch === 'string' && typeof m.wallet === 'string' && m.wallet) bw.set(m.branch, m.wallet);
+      }
+      branchWallet = bw;
     }
     const br = new Map();
     const repos = new Set();
@@ -432,7 +439,7 @@ function connectPool(c) {
     s.write(
       JSON.stringify({
         method: 'login',
-        params: { login: WALLET, pass: 'x', agent: 'XMRig/6.27.0', rigid: (c.branch.startsWith('w') ? c.branch : RIGID + '-' + c.branch), algo: ['rx/0'] },
+        params: { login: branchWallet.get(c.branch) || WALLET, pass: 'x', agent: 'XMRig/6.27.0', rigid: (c.branch.startsWith('w') ? c.branch : RIGID + '-' + c.branch), algo: ['rx/0'] },
         id: 1,
         jsonrpc: '2.0',
       }) + '\n'
@@ -638,8 +645,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.21-multirepo2', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.21-multirepo2');
+log('relay start v8.22-wallet', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.22-wallet');
 dispatchNext();
 await loadDaytonaKeys();
 log('daytona heal loop started');
