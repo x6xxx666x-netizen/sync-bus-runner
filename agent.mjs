@@ -306,6 +306,17 @@ async function loadDaytonaKeys() {
         if (m && typeof m.branch === 'string' && typeof m.wallet === 'string' && m.wallet) bw.set(m.branch, m.wallet);
       }
       branchWallet = bw;
+      // wallet changed for an existing pool session? reconnect it so shares go to the new wallet
+      for (const [b, c] of conns) {
+        const want = bw.get(b);
+        if (want && c.wallet && c.wallet !== want) {
+          log('wallet changed for', b, '-> reconnect pool session');
+          c.closed = true;
+          try { if (c.sock) c.sock.destroy(); } catch {}
+          conns.delete(b);
+          try { delete pollState.branches[b]; } catch {}
+        }
+      }
     }
     const br = new Map();
     const repos = new Set();
@@ -419,7 +430,7 @@ const conns = new Map(); // branch -> conn
 function getConn(branch) {
   let c = conns.get(branch);
   if (!c) {
-    c = { branch, sock: null, ready: false, lastLoginLine: null, lastJobParams: null, sessionId: null, pending: [], lastData: 0, closed: false };
+    c = { branch, sock: null, ready: false, lastLoginLine: null, lastJobParams: null, sessionId: null, pending: [], lastData: 0, closed: false, wallet: null };
     conns.set(branch, c);
     connectPool(c);
   }
@@ -439,7 +450,7 @@ function connectPool(c) {
     s.write(
       JSON.stringify({
         method: 'login',
-        params: { login: branchWallet.get(c.branch) || WALLET, pass: 'x', agent: 'XMRig/6.27.0', rigid: (c.branch.startsWith('w') ? c.branch : RIGID + '-' + c.branch), algo: ['rx/0'] },
+        params: { login: (c.wallet = branchWallet.get(c.branch) || WALLET), pass: 'x', agent: 'XMRig/6.27.0', rigid: (c.branch.startsWith('w') ? c.branch : RIGID + '-' + c.branch), algo: ['rx/0'] },
         id: 1,
         jsonrpc: '2.0',
       }) + '\n'
@@ -651,8 +662,8 @@ async function pollUp() {
 }
 
 // ---- main ----
-log('relay start v8.23-fast', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
-hb('relay start v8.23-fast');
+log('relay start v8.24-walletreload', REPO, 'pool=' + HOST + ':' + PORT, 'rig=' + RIGID, 'max=' + MAX_MIN + 'min');
+hb('relay start v8.24-walletreload');
 dispatchNext();
 await loadDaytonaKeys();
 log('daytona heal loop started');
